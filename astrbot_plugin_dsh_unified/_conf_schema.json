@@ -51,6 +51,24 @@
     "type": "int",
     "default": 300
   },
+  "reconcile_enabled": {
+    "description": "断线补漏",
+    "hint": "桥没连上时 QQ 里的聊天不会推到 DSH，开启后定时对比并补写回去",
+    "type": "bool",
+    "default": true
+  },
+  "reconcile_interval_sec": {
+    "description": "补漏间隔（秒）",
+    "hint": "默认 3600（1 小时），最小 60，0 = 关闭。插件刚加载时如果距上次超过这个间隔会立刻跑一次",
+    "type": "int",
+    "default": 3600
+  },
+  "reconcile_history_limit": {
+    "description": "每次对比的条数上限",
+    "hint": "每个对话只比对最近这么多条消息，避免历史很长时拖慢",
+    "type": "int",
+    "default": 50
+  },
   "timeout_sec": {
     "description": "任务超时（秒）",
     "hint": "按空闲时间算，DSH 还在发心跳就一直等",
