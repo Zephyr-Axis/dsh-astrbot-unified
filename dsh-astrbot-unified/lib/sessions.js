@@ -507,36 +507,6 @@ export function createSessionOps(ctx, mapping, config, logger) {
   }
 
   /**
-   * 归档堆积清理：归档数超过 after 条时，把最旧的删到只剩 keep 条。
-   *
-   * 为什么需要：归档只是打标记，文件还在磁盘上。桥长期跑下来会越积越多，
-   * 手机存储吃紧。归档列表是追加顺序，前面就是最旧的。
-   *
-   * 返回 { before, after, deleted:[], failed:[] }
-   */
-  async function purgeArchived({ after = 20, keep = 5 } = {}) {
-    const reg = ctx.workspaceRegistry
-    const list = Array.isArray(reg?.archivedSessionIds) ? [...reg.archivedSessionIds] : []
-    const result = { before: list.length, after: list.length, deleted: [], failed: [] }
-    if (list.length <= after) return result
-
-    // 保留最新的 keep 条，其余从最旧的开始删
-    const victims = list.slice(0, Math.max(0, list.length - keep))
-    for (const sid of victims) {
-      const r = await purge(sid)
-      if (r.deleted) result.deleted.push(sid)
-      else result.failed.push({ sessionId: sid, reason: r.reason })
-    }
-    // 删成功的那些不该再留在归档列表里（seam 的 dshGoForget 会摘，兜底再确认一次）
-    try {
-      const left = new Set(result.failed.map((f) => f.sessionId))
-      const now = (reg.archivedSessionIds ?? []).filter((id) => left.has(id) || !result.deleted.includes(id))
-      result.after = now.length
-    } catch { /* ignore */ }
-    return result
-  }
-
-  /**
    * 归档会话（AstrBot 删了对应 conversation）。
    *
    * 注意：DSH 的 archiveSession 只往 archivedSessionIds 加标记，
@@ -568,7 +538,7 @@ export function createSessionOps(ctx, mapping, config, logger) {
 
   return {
     ensureSession, appendExternal, appendResetMarker, appendAsTurn,
-    appendUserMessage, archive, setTitle, flushSession, purge, purgeArchived,
+    appendUserMessage, archive, setTitle, flushSession, purge,
     tailMessages, appendBatch,
     // 已绑定 base 的版本，调用方不用自己算
     cwdFor: (umo) => cwdForUmo(umo, config.baseCwd || config.cwd || process.cwd()),
