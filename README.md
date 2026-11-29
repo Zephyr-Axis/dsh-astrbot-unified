@@ -106,7 +106,7 @@ AstrBot 侧：
 
 ## 它解决什么
 
-两个能力，一个插件搞定。
+四个能力，一个插件搞定。
 
 ### 1. AstrBot 的 LLM 自主调用 DSH
 
@@ -203,6 +203,31 @@ QQ ──OneBot──▶ AstrBot（主脑）
 ```
 
 两条路径共用一个 DSH 会话：**执行产生的回合和镜像记录在同一条时间线里。**
+
+### 4. 断线补漏
+
+镜像靠「有人说话」触发。桥没连上时（App 被系统杀、AstrBot 重启），
+那段时间的 QQ 聊天只在 AstrBot 里，DSH 这边就是缺的。
+
+补漏是定时对比：
+
+```
+AstrBot 每个 conversation 的最近历史  ──▶  POST /reconcile
+                                          ↓
+                              DSH 拿会话尾巴当锚点比对
+                                          ↓
+                              只补锚点之后缺的那几条
+```
+
+- 默认每 1 小时一次（`reconcile_interval_sec`，最小 60 秒，0 = 关闭）
+- 插件刚加载时，如果距上次超过一个间隔就立刻补一次，否则等下一轮
+- 每个对话只比对最近 `reconcile_history_limit`（默认 50）条，历史再长也不拖
+- **锚点对不上就不动**（比如 `/reset` 清过历史），返回 `no-anchor`，绝不整段重写
+- 一条都没补成（桥断了 / 全 500）不记账，下一轮立刻重试
+
+AstrBot 历史里每条用户消息后面会挂一段 `<system_reminder>`（时间、昵称），
+补漏时会剥掉，写进 DSH 的只有正文。
+
 
 ## 安装
 
@@ -305,6 +330,9 @@ cd dsh-astrbot-unified
 | `long_result_threshold` | `1500` | 超过这个字符数就原样单独发，LLM 只做简短确认 |
 | `timeout_sec` | `900` | 任务超时（秒），按空闲算 |
 | `delete_sync_interval_sec` | `300` | 删除同步轮询间隔（秒），最小 30，0 = 关闭 |
+| `reconcile_enabled` | `true` | 断线补漏开关 |
+| `reconcile_interval_sec` | `3600` | 补漏间隔（秒），最小 60，0 = 关闭 |
+| `reconcile_history_limit` | `50` | 每次只比对每个对话最近这么多条 |
 | `allow_groups` | `[]` | 允许的群号，空 = 仅管理员 |
 | `allow_users` | `[]` | 允许的 QQ 号，空 = 仅管理员 |
 
