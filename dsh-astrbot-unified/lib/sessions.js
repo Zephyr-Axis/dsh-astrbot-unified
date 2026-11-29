@@ -451,6 +451,92 @@ export function createSessionOps(ctx, mapping, config, logger) {
   }
 
   /**
+   * 直接删除会话（不走归档）。
+   *
+   * 优先用引擎自带的删除通道 `sessionPersistence.dshGoDeletion.delete`：
+   * 它会先摘掉 agent、写 tombstone、再删文件，还会顺手清项目缓存 / 搜索索引 / 工作区引用。
+   * 自己 rm 目录会留下「索引里还有、文件没了」的坏状态，所以不能那么干。
+   *
+   * 返回 { deleted, reason?, via?, alreadyGone?, archived? }
+   */
+  async function purge(sessionId) {
+    // 1) 先把 agent 摘掉，否则删除通道会以 writer-held 拒绝
+    try {
+      const agent = ctx.agents?.get?.(sessionId)
+      if (agent) {
+        if (typeof agent.dshGoDispose === 'function') {
+          agent.dshGoDeleting = true
+          await agent.dshGoDispose()
+        } else if (typeof ctx.agents?.dispose === 'function') {
+          await ctx.agents.dispose(sessionId)
+        }
+      }
+    } catch (err) {
+      logger?.warn?.('[unified] 删除前摘除 agent %s 失败：%s', sessionId, err?.message ?? err)
+    }
+
+    // 2) 走引擎的删除通道
+    const seam = ctx.sessionPersistence?.dshGoDeletion
+    if (seam && typeof seam.delete === 'function') {
+      // cleanup 要交给各服务自己收尾：项目缓存 / 搜索索引 / 工作区引用，
+      // 少一个都会留下「索引里有、文件没了」的残留。
+      const forget = (svc) => (typeof svc?.dshGoForget === 'function' ? svc.dshGoForget(sessionId) : undefined)
+      try {
+        await seam.delete(sessionId, {
+          validate: async () => {},
+          dispose: async () => {},
+          cleanup: async () => {
+            await forget(ctx.get?.('sessionProjectionCache'))
+            await forget(ctx.get?.('sessionQuery'))
+            await forget(ctx.workspaceRegistry)
+          },
+        })
+        return { deleted: true, via: 'seam' }
+      } catch (err) {
+        const code = err?.code ?? ''
+        if (code === 'not-found') return { deleted: true, via: 'seam', alreadyGone: true }
+        logger?.warn?.('[unified] 删除 %s 失败（%s）：%s', sessionId, code || 'unknown', err?.message ?? err)
+        return { deleted: false, reason: code || String(err?.message ?? err) }
+      }
+    }
+
+    // 3) 没有删除通道（旧引擎）：退回归档
+    logger?.warn?.('[unified] 这台引擎没有删除通道，%s 改为归档', sessionId)
+    const ok = await archive(sessionId)
+    return { deleted: false, reason: 'no-seam', archived: ok }
+  }
+
+  /**
+   * 归档堆积清理：归档数超过 after 条时，把最旧的删到只剩 keep 条。
+   *
+   * 为什么需要：归档只是打标记，文件还在磁盘上。桥长期跑下来会越积越多，
+   * 手机存储吃紧。归档列表是追加顺序，前面就是最旧的。
+   *
+   * 返回 { before, after, deleted:[], failed:[] }
+   */
+  async function purgeArchived({ after = 20, keep = 5 } = {}) {
+    const reg = ctx.workspaceRegistry
+    const list = Array.isArray(reg?.archivedSessionIds) ? [...reg.archivedSessionIds] : []
+    const result = { before: list.length, after: list.length, deleted: [], failed: [] }
+    if (list.length <= after) return result
+
+    // 保留最新的 keep 条，其余从最旧的开始删
+    const victims = list.slice(0, Math.max(0, list.length - keep))
+    for (const sid of victims) {
+      const r = await purge(sid)
+      if (r.deleted) result.deleted.push(sid)
+      else result.failed.push({ sessionId: sid, reason: r.reason })
+    }
+    // 删成功的那些不该再留在归档列表里（seam 的 dshGoForget 会摘，兜底再确认一次）
+    try {
+      const left = new Set(result.failed.map((f) => f.sessionId))
+      const now = (reg.archivedSessionIds ?? []).filter((id) => left.has(id) || !result.deleted.includes(id))
+      result.after = now.length
+    } catch { /* ignore */ }
+    return result
+  }
+
+  /**
    * 归档会话（AstrBot 删了对应 conversation）。
    *
    * 注意：DSH 的 archiveSession 只往 archivedSessionIds 加标记，
@@ -482,7 +568,7 @@ export function createSessionOps(ctx, mapping, config, logger) {
 
   return {
     ensureSession, appendExternal, appendResetMarker, appendAsTurn,
-    appendUserMessage, archive, setTitle, flushSession,
+    appendUserMessage, archive, setTitle, flushSession, purge, purgeArchived,
     tailMessages, appendBatch,
     // 已绑定 base 的版本，调用方不用自己算
     cwdFor: (umo) => cwdForUmo(umo, config.baseCwd || config.cwd || process.cwd()),
