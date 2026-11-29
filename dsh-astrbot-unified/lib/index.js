@@ -24,6 +24,10 @@ export const inject = ['sessions', 'agents', 'workspaceRegistry', 'sessionPersis
 const DEFAULTS = {
   host: '127.0.0.1',
   port: 3188,
+  // 归档堆积清理：默认关，开了以后归档数超过阈值就把最旧的删掉
+  purgeArchived: false,
+  purgeArchivedAfter: 20,
+  purgeArchivedTo: 5,
   sourceTag: 'QQ · AstrBot',
   asTurn: true,
   // 反向调 AstrBot 时用的临时会话：用完就删，删不掉的按 TTL 兜底
@@ -187,6 +191,18 @@ export function apply(ctx, rawConfig = {}) {
       setInterval(sweep, every).unref?.()
       setTimeout(sweep, 20 * 1000).unref?.()
     }
+    // 归档堆积清理：开着的话每轮顺手检查一次，超阈值就删最旧的
+    if (config.purgeArchived) {
+      const every = 10 * 60 * 1000
+      const run = () => ops.purgeArchived({
+        after: Math.max(0, Number(config.purgeArchivedAfter) || 0),
+        keep: Math.max(0, Number(config.purgeArchivedTo) || 0),
+      }).then((r) => {
+        if (r.deleted.length) logger.info?.('[unified] 归档清理：删掉 %d 条（剩 %d）', r.deleted.length, r.after)
+      }).catch((err) => logger.warn?.('[unified] 归档清理失败：%s', err?.message ?? err))
+      setInterval(run, every).unref?.()
+      setTimeout(run, 60 * 1000).unref?.()
+    }
   })().catch((err) => logger.error?.('[unified] 启动失败：%s', err?.message ?? err))
 
   async function loadToken() {
@@ -273,7 +289,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge-archived'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -381,12 +397,14 @@ export function apply(ctx, rawConfig = {}) {
           const targets = (snaps || [])
             .map((x) => ({ id: x?.header?.id, cwd: x?.header?.cwd }))
             .filter((x) => x.id && !mapped.has(x.id) && String(x.cwd || '').includes('/qq/'))
-          const archived = []
+          const removed = []
           for (const t of targets) {
-            if (await ops.archive(t.id)) archived.push(t.id)
+            const r = await ops.purge(t.id)
+            if (r.deleted) removed.push(t.id)
+            else if (await ops.archive(t.id)) removed.push(t.id)
           }
-          logger?.info?.('[unified] 清理孤儿：%d 个', archived.length)
-          return json(res, 200, { ok: true, archived, count: archived.length })
+          logger?.info?.('[unified] 清理孤儿：%d 个', removed.length)
+          return json(res, 200, { ok: true, deleted: removed, count: removed.length })
         }
 
         // 按 umo 清空：归档该群/私聊下的所有会话（含映射表里没有的孤儿）
@@ -414,9 +432,12 @@ export function apply(ctx, rawConfig = {}) {
           }
 
           const all = [...new Set([...known, ...onDisk])]
+          // 删除不刚需 agent 参与：引擎有删除通道就直接删，没有才退回归档
           const archived = []
           for (const sid of all) {
-            if (await ops.archive(sid)) archived.push(sid)
+            const r = await ops.purge(sid)
+            if (r.deleted) archived.push(sid)
+            else if (await ops.archive(sid)) archived.push(sid)
           }
           // 清掉映射
           // DSH 会话要没了，绑在它们名下的 AstrBot 长期会话一起清
@@ -467,7 +488,12 @@ export function apply(ctx, rawConfig = {}) {
             target = mapping.get(umo, cid)?.sessionId
           }
           if (!target) return json(res, 200, { ok: true, skipped: 'no-mapping' })
-          const ok = await ops.archive(target)
+          // mode=archive 只归档不删（排查/对照用）；默认直接删
+          const archiveOnly = body.mode === 'archive'
+          const pr = archiveOnly
+            ? { deleted: false, archived: await ops.archive(target) }
+            : await ops.purge(target)
+          const ok = pr.deleted ? true : (pr.archived ?? await ops.archive(target))
           if (umo && cid) { mapping.drop(umo, cid); await mapping.save() }
           // DSH 会话没了，它名下的 AstrBot 长期会话也没用了
           let dropped = null
@@ -478,7 +504,35 @@ export function apply(ctx, rawConfig = {}) {
               logger?.warn?.('[unified] 清理绑定会话失败：%s', err?.message ?? err)
             }
           }
-          return json(res, 200, { ok, sessionId: target, dropped })
+          return json(res, 200, { ok, sessionId: target, deleted: pr.deleted, dropped })
+        }
+
+        // 手动触发归档清理（不传参就用配置里的阈值）
+        if (req.method === 'POST' && url.pathname === '/purge-archived') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const after = Number.isFinite(Number(body.after)) ? Number(body.after) : config.purgeArchivedAfter
+          const keep = Number.isFinite(Number(body.keep)) ? Number(body.keep) : config.purgeArchivedTo
+          try {
+            const r = await ops.purgeArchived({ after: Math.max(0, after), keep: Math.max(0, keep) })
+            if (r.deleted.length) logger.info?.('[unified] 归档清理：删掉 %d 条', r.deleted.length)
+            return json(res, 200, { ok: true, ...r })
+          } catch (err) {
+            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
+          }
+        }
+
+        // 看一眼归档现状
+        if (req.method === 'GET' && url.pathname === '/archived') {
+          const ids = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
+            ? [...ctx.workspaceRegistry.archivedSessionIds] : []
+          return json(res, 200, {
+            ok: true,
+            count: ids.length,
+            threshold: config.purgeArchivedAfter,
+            keep: config.purgeArchivedTo,
+            enabled: config.purgeArchived === true,
+            ids,
+          })
         }
 
         // 补漏：AstrBot 把某个 cid 最近的完整消息发过来，DSH 比对尾巴后补写缺的。
