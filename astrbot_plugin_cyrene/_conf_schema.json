@@ -1,0 +1,271 @@
+{
+  "enabled": {
+    "description": "启用 Cyrene",
+    "hint": "关掉后本插件所有注入、工具、命令全部失效，不影响其他人格设置",
+    "type": "bool",
+    "default": true
+  },
+  "identity": {
+    "description": "身份判断",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "告诉模型本轮说话的人是谁",
+        "hint": "关掉后模型只能靠上下文猜身份，容易认错人",
+        "type": "bool",
+        "default": true
+      },
+      "owner_ids": {
+        "description": "开拓者的 QQ 号",
+        "hint": "一行一个。只有这里列出的号会被当成开拓者，其余一律按其他人对待",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "2242272951"
+        ]
+      },
+      "owner_alias": {
+        "description": "对开拓者的称呼",
+        "type": "string",
+        "default": "伙伴"
+      },
+      "persona_id": {
+        "description": "人设写进哪个 ID",
+        "hint": "/cyrene 装人设 时用这个 ID 创建或更新人格，默认 cyrene",
+        "type": "string",
+        "default": "cyrene"
+      }
+    }
+  },
+  "worldbook": {
+    "description": "世界书",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "注入世界书",
+        "type": "bool",
+        "default": true
+      },
+      "inline": {
+        "description": "内嵌条目",
+        "hint": "直接在 WebUI 里写。格式：## 标题 换行 - 触发词: 词一, 词二 换行 正文。留空则只用目录里的 .md 文件",
+        "type": "text",
+        "default": ""
+      },
+      "scan_depth": {
+        "description": "扫描深度",
+        "hint": "往回看几轮找触发词（1-5）。只看本轮设 1，能接住「刚才说的那个」设 3",
+        "type": "int",
+        "default": 3
+      },
+      "max_active": {
+        "description": "每轮最多注入几条",
+        "hint": "默认 8。常驻条目不占这个上限",
+        "type": "int",
+        "default": 8
+      },
+      "budget": {
+        "description": "字数上限",
+        "hint": "超出后按优先级从低往高裁掉，默认 1600",
+        "type": "int",
+        "default": 1600
+      },
+      "case_sensitive": {
+        "description": "触发词区分大小写",
+        "type": "bool",
+        "default": false
+      }
+    }
+  },
+  "memory": {
+    "description": "记忆",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用记忆",
+        "type": "bool",
+        "default": true
+      },
+      "inject": {
+        "description": "每轮自动取回相关记忆",
+        "type": "bool",
+        "default": true
+      },
+      "top_k": {
+        "description": "每轮取回条数",
+        "hint": "3-5 足够，多了会挤占上下文",
+        "type": "int",
+        "default": 4
+      },
+      "budget": {
+        "description": "注入字数上限",
+        "type": "int",
+        "default": 800
+      },
+      "max_per_user": {
+        "description": "每人最多存几条",
+        "hint": "超了淘汰重要度低、久未更新的；0 表示不限制",
+        "type": "int",
+        "default": 200
+      },
+      "allow_llm_write": {
+        "description": "允许模型自己写记忆",
+        "hint": "开启后模型有 remember 工具，会自己判断什么值得记。关掉就只能用 /cyrene 记",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "relation": {
+    "description": "关系状态",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用关系状态",
+        "type": "bool",
+        "default": true
+      },
+      "mood": {
+        "description": "允许心情状态",
+        "hint": "模型可以通过 set_mood 改自己的心情，会随时间淡回平静",
+        "type": "bool",
+        "default": true
+      },
+      "default_familiarity": {
+        "description": "陌生人的初始熟悉度",
+        "hint": "0-100。对不在开拓者名单里的人，第一次见面从多少开始，默认 20",
+        "type": "int",
+        "default": 20
+      },
+      "owner_familiarity": {
+        "description": "开拓者的初始熟悉度",
+        "hint": "默认 100（一上来就是满的）。只对名单里的号生效",
+        "type": "int",
+        "default": 100
+      },
+      "owner_never_fade": {
+        "description": "开拓者的关系不随时间变淡",
+        "hint": "开启后久不联系也不会掉熟悉度；别人照常衰减",
+        "type": "bool",
+        "default": true
+      },
+      "care": {
+        "description": "记挂对方的状态",
+        "hint": "开启后模型有 note_care / clear_care 工具，会把「他最近很累」这类事记下来，48 小时内带进上下文",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "scene": {
+    "description": "场景模式",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用括号场景切换",
+        "hint": "用户打（括号）时切到叙述＋对话，不打就回普通对话",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "capability": {
+    "description": "能力总则",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "注入能力总则",
+        "type": "bool",
+        "default": true
+      },
+      "text": {
+        "description": "自定义内容",
+        "hint": "留空用内置版本。这段只该写「怎么做」，不要写人格或语气",
+        "type": "text",
+        "default": ""
+      },
+      "budget": {
+        "description": "字数上限",
+        "hint": "默认 900。超过这个数它就会开始跟人设抢戏",
+        "type": "int",
+        "default": 900
+      }
+    }
+  },
+  "expression": {
+    "description": "表情（别的插件提供的发表情工具）",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "提示她可以发表情",
+        "hint": "检测到本轮工具里有发表情的就加一段用法提示；没检测到就不加，不会凭空提一个调不动的能力",
+        "type": "bool",
+        "default": true
+      },
+      "allow_send": {
+        "description": "对方插件允许发送吗",
+        "hint": "auto = 不知道，让她试一次、失败就停；on = 已开启，正常用；off = 已关闭，直接别调",
+        "type": "string",
+        "options": [
+          "auto",
+          "on",
+          "off"
+        ],
+        "default": "auto"
+      },
+      "budget": {
+        "description": "字数上限",
+        "type": "int",
+        "default": 360
+      }
+    }
+  },
+  "humanize": {
+    "description": "拟人化",
+    "type": "object",
+    "items": {
+      "typing_status": {
+        "description": "发送「正在输入」状态",
+        "hint": "需要 NapCat/aiocqhttp。其他平台自动跳过",
+        "type": "bool",
+        "default": true
+      },
+      "delay": {
+        "description": "开口前等一会儿",
+        "type": "bool",
+        "default": true
+      },
+      "delay_min": {
+        "description": "最短等待（秒）",
+        "type": "float",
+        "default": 1.0
+      },
+      "delay_max": {
+        "description": "最长等待（秒）",
+        "hint": "按回复字数估算后再夹在这个区间里",
+        "type": "float",
+        "default": 6.0
+      }
+    }
+  },
+  "scope": {
+    "description": "生效范围",
+    "type": "object",
+    "items": {
+      "private_only": {
+        "description": "只在私聊生效",
+        "hint": "关掉则群聊也注入。群聊里建议关掉关系状态和记忆，避免当着别人念他的私事",
+        "type": "bool",
+        "default": false
+      },
+      "group_whitelist": {
+        "description": "群聊白名单",
+        "hint": "填群号，一行一个。留空表示不限制",
+        "type": "text",
+        "default": ""
+      }
+    }
+  }
+}
