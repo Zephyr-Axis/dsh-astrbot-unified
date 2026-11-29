@@ -24,10 +24,6 @@ export const inject = ['sessions', 'agents', 'workspaceRegistry', 'sessionPersis
 const DEFAULTS = {
   host: '127.0.0.1',
   port: 3188,
-  // 归档堆积清理：默认关，开了以后归档数超过阈值就把最旧的删掉
-  purgeArchived: false,
-  purgeArchivedAfter: 20,
-  purgeArchivedTo: 5,
   sourceTag: 'QQ · AstrBot',
   asTurn: true,
   // 反向调 AstrBot 时用的临时会话：用完就删，删不掉的按 TTL 兜底
@@ -191,18 +187,6 @@ export function apply(ctx, rawConfig = {}) {
       setInterval(sweep, every).unref?.()
       setTimeout(sweep, 20 * 1000).unref?.()
     }
-    // 归档堆积清理：开着的话每轮顺手检查一次，超阈值就删最旧的
-    if (config.purgeArchived) {
-      const every = 10 * 60 * 1000
-      const run = () => ops.purgeArchived({
-        after: Math.max(0, Number(config.purgeArchivedAfter) || 0),
-        keep: Math.max(0, Number(config.purgeArchivedTo) || 0),
-      }).then((r) => {
-        if (r.deleted.length) logger.info?.('[unified] 归档清理：删掉 %d 条（剩 %d）', r.deleted.length, r.after)
-      }).catch((err) => logger.warn?.('[unified] 归档清理失败：%s', err?.message ?? err))
-      setInterval(run, every).unref?.()
-      setTimeout(run, 60 * 1000).unref?.()
-    }
   })().catch((err) => logger.error?.('[unified] 启动失败：%s', err?.message ?? err))
 
   async function loadToken() {
@@ -289,7 +273,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge-archived'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -505,34 +489,6 @@ export function apply(ctx, rawConfig = {}) {
             }
           }
           return json(res, 200, { ok, sessionId: target, deleted: pr.deleted, dropped })
-        }
-
-        // 手动触发归档清理（不传参就用配置里的阈值）
-        if (req.method === 'POST' && url.pathname === '/purge-archived') {
-          const body = JSON.parse((await readBody(req)) || '{}')
-          const after = Number.isFinite(Number(body.after)) ? Number(body.after) : config.purgeArchivedAfter
-          const keep = Number.isFinite(Number(body.keep)) ? Number(body.keep) : config.purgeArchivedTo
-          try {
-            const r = await ops.purgeArchived({ after: Math.max(0, after), keep: Math.max(0, keep) })
-            if (r.deleted.length) logger.info?.('[unified] 归档清理：删掉 %d 条', r.deleted.length)
-            return json(res, 200, { ok: true, ...r })
-          } catch (err) {
-            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
-          }
-        }
-
-        // 看一眼归档现状
-        if (req.method === 'GET' && url.pathname === '/archived') {
-          const ids = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-            ? [...ctx.workspaceRegistry.archivedSessionIds] : []
-          return json(res, 200, {
-            ok: true,
-            count: ids.length,
-            threshold: config.purgeArchivedAfter,
-            keep: config.purgeArchivedTo,
-            enabled: config.purgeArchived === true,
-            ids,
-          })
         }
 
         // 补漏：AstrBot 把某个 cid 最近的完整消息发过来，DSH 比对尾巴后补写缺的。
