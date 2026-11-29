@@ -106,7 +106,7 @@ AstrBot 侧：
 
 ## 它解决什么
 
-五个能力，一个插件搞定。
+四个能力，一个插件搞定。
 
 ### 1. AstrBot 的 LLM 自主调用 DSH
 
@@ -188,7 +188,7 @@ curl -s -X POST http://127.0.0.1:3188/astrbot/ask \
 - 在 DSH Go / 网页端能看到 QQ 聊了什么
 - 对话按群 / 私聊自动分到不同工作目录
 - 用户消息渲染成**真正的用户气泡**，助手回复在回合里
-- AstrBot 那边 `/reset` 或删除对话，DSH 侧跟着标记 / 归档
+- AstrBot 那边 `/reset` 或删除对话，DSH 侧跟着删掉对应会话
 
 **调过 `dsh_ask` 的轮次不会重复记录**——DSH 那边已经有真实回合了，
 镜像会自动跳过助手回复，只留用户原话。
@@ -227,24 +227,6 @@ AstrBot 每个 conversation 的最近历史  ──▶  POST /reconcile
 
 AstrBot 历史里每条用户消息后面会挂一段 `<system_reminder>`（时间、昵称），
 补漏时会剥掉，写进 DSH 的只有正文。
-
-### 5. 归档清理
-
-**归档只是打标记，文件还在磁盘上**——长期跑下来会越积越多。所以：
-
-- 桥判定「AstrBot 那边删了对话」时，**直接删**，不再只是归档
-- 删除走引擎自带的通道 `sessionPersistence.dshGoDeletion.delete`：
-  先摘 agent、写 tombstone、再删文件，顺手清项目缓存 / 搜索索引 / 工作区引用。
-  自己 `rm` 目录会留下「索引里有、文件没了」的坏状态，不能那么干
-- 归档数量超过 `purgeArchivedAfter`（默认 20）时，从最旧的开始删到只剩
-  `purgeArchivedTo`（默认 5）条。**这项默认关**，要开就把 `purgeArchived` 设成 `true`
-- 引擎没有删除通道（旧版本）时自动退回归档，不会卡住
-
-```
-归档 23 条，after=20 keep=5
-  → 删掉最旧的 18 条，留最新 5 条
-```
-
 
 ## 安装
 
@@ -323,9 +305,6 @@ cd dsh-astrbot-unified
 | `astrbotTtlHours` | `6` | 兜底：漏掉的临时会话超过这个小时数就扫掉 |
 | `astrbotSweepMinutes` | `30` | 兜底扫描间隔 |
 | `astrbotSweepByUsername` | `false` | 兜底时是否连「没前缀、但归属桥接身份」的会话一起清 |
-| `purgeArchived` | `false` | 归档堆到阈值就真删（默认关） |
-| `purgeArchivedAfter` | `20` | 归档超过这个数就清理 |
-| `purgeArchivedTo` | `5` | 清完只留最新的这么多条 |
 
 目录结构：
 
@@ -368,7 +347,7 @@ cd dsh-astrbot-unified
 | POST | `/inbound` | 执行任务，SSE 回传：`{umo, text}` |
 | POST | `/append` | 写一条消息：`{umo, cid, role, text}` |
 | POST | `/reset` | 标记上下文作废：`{umo, cid}` |
-| POST | `/archive` | 删掉单条会话：`{umo, cid}` 或 `{sessionId}`（引擎有删除通道就真删，没有才归档） |
+| POST | `/archive` | 删掉单条会话：`{umo, cid}` 或 `{sessionId}`（有删除通道就真删，没有才归档） |
 | POST | `/archive-umo` | **清空整个群**：`{umo}`，含孤儿会话 + 空工作区 |
 | POST | `/clean-orphans` | 清理所有孤儿会话 |
 | POST | `/astrbot/ask` | 问 AstrBot 的 LLM，**问完自动删掉那条 conversation** |
@@ -377,8 +356,6 @@ cd dsh-astrbot-unified
 | POST | `/astrbot/drop` | 按 sessionId 删一条：`{sessionId, username?}` |
 | GET | `/astrbot/binds` | 看长期会话都绑在哪条 DSH 会话上 |
 | POST | `/astrbot/drop-bound` | DSH 会话没了 → 删它名下所有 AstrBot 会话 |
-| GET | `/archived` | 看归档现状（条数、阈值、是否开着自动清理） |
-| POST | `/purge-archived` | 立刻清一次归档：`{after, keep}`，不传用配置值 |
 
 ## 实现上的坑
 
@@ -443,7 +420,7 @@ turn/start → step/start → assistant/message → step/end → turn/end
 
 ### 8. 删除同步要区分「换会话」和「删会话」
 
-AstrBot 换 conversation（`/new`、`/reset`）时旧 cid 会消失，但**不代表用户删了对话**。只有当整个 umo 一条 conversation 都不剩时才该归档。
+AstrBot 换 conversation（`/new`、`/reset`）时旧 cid 会消失，但**不代表用户删了对话**。只有当整个 umo 一条 conversation 都不剩时才该删。
 
 同时要跳过 `webchat:*`——那是程序调 API 产生的，不是真实聊天。
 
@@ -451,20 +428,28 @@ AstrBot 换 conversation（`/new`、`/reset`）时旧 cid 会消失，但**不�
 
 `ctx.sessions.get()` 只查内存。重启后所有会话都不在内存里，直接重建会撞 `already exists`。正确做法是先 `ctx.agents.resume({ resumeSessionId })`。
 
-### 10. 归档 ≠ 删除工作区
+### 10. 真删要走引擎的删除通道
 
-`workspaceRegistry.archiveSession()` 只往 `archivedSessionIds` 加标记，**不动 `sessionIds`**，
-也不删工作区实体。而界面列表读的是 `sessionIds`，所以会出现「归档了但还显示」。
+`workspaceRegistry.archiveSession()` 只是往 `archivedSessionIds` 加标记，
+**不动 `sessionIds`**，JSONL 也还在磁盘上——那不算删。
 
-三层都要清：
+真删用 `sessionPersistence.dshGoDeletion.delete(id, hooks)`：
 
 ```js
-archiveSession(id)                        // 1. 会话进归档
-ws.detachSession(id)                      // 2. 从 sessionIds 摘掉
-workspaceRegistry.delete(ws.id)           // 3. 工作区空了就删注册
+await seam.delete(id, {
+  validate: async () => {},
+  dispose:  async () => {},      // agent 由调用方先摘
+  cleanup:  async () => {        // 三个派生数据都要清
+    await cache.dshGoForget(id)
+    await query.dshGoForget(id)
+    await workspace.dshGoForget(id)
+  },
+})
 ```
 
-`delete()` 只删注册，保留目录和日志，不会丢数据。
+它会写 tombstone、删文件、摘工作区引用。**自己 `rm` 目录不行**——索引里还留着，
+界面点开会报错。调用前必须先把 agent 摘掉（`agent.dshGoDispose()`），
+否则会以 `writer-held` 拒绝。
 
 ### 11. 删除同步不能用「基线 + 差异」
 
@@ -480,7 +465,7 @@ workspaceRegistry.delete(ws.id)           // 3. 工作区空了就删注册
 
 ```
 GET  /orphans        列出磁盘上有、映射里没有的 qq 会话
-POST /clean-orphans  一键归档所有孤儿
+POST /clean-orphans  一键删掉所有孤儿
 ```
 
 ### 13. `/api/v1/chat` 的 `username` 不能是管理员
@@ -501,7 +486,8 @@ username is reserved for an AstrBot administrator
 
 ## 已知限制
 
-- **DSH 侧无法真删会话**，只有归档（`workspaceRegistry.archiveSession`）。JSONL 仍留在磁盘。
+- 真删会话要靠引擎的删除通道（`sessionPersistence.dshGoDeletion`）。旧引擎没有这个通道，
+  那时只能归档，JSONL 仍留在磁盘。
 - AstrBot 的删除操作**没有事件钩子**，只能轮询发现。
 - 助手回复在 DSH 的模型选择里可能显示为未知模型（`provider: astrbot`）。
 - 目前只支持 `aiocqhttp`（NapCat / OneBot v11）。
