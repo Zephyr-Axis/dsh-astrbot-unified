@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+import os
+import re
+import time
 import uuid
 
 import httpx
@@ -34,6 +37,51 @@ DSH_TOOL_DESC = (
 )
 
 
+# 历史里每条用户消息后面会挂一段 <system_reminder>（时间、昵称等），
+# 补漏时要把它们剥掉，否则写进 DSH 的记录会多出一堆噪音。
+REMINDER_RE = re.compile(r"<system_reminder>.*?</system_reminder>", re.S | re.I)
+
+
+def _plain_of(content) -> str:
+    """把一条消息的 content 数组拼成纯文本，去掉注入的提醒块。"""
+    if isinstance(content, str):
+        return REMINDER_RE.sub("", content).strip()
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str) and text:
+            parts.append(text)
+    return REMINDER_RE.sub("", "\n".join(parts)).strip()
+
+
+def _history_items(history) -> list[dict]:
+    """把 AstrBot 的 history（JSON 字符串或列表）转成 [{role, text}]。"""
+    if isinstance(history, str):
+        try:
+            history = json.loads(history or "[]")
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(history, list):
+        return []
+    out = []
+    for msg in history:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _plain_of(msg.get("content"))
+        if text:
+            out.append({"role": role, "text": text})
+    return out
+
+
 class DshUnifiedPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -41,6 +89,8 @@ class DshUnifiedPlugin(Star):
         self._executed: dict[str, bool] = {}     # umo -> 本轮是否调过 dsh_ask
         self._last_bot_text: dict[str, str] = {}
         self._sweep_task: asyncio.Task | None = None
+        self._reconcile_task: asyncio.Task | None = None
+        self._last_reconcile: float = 0.0
 
     # ---------- 配置 ----------
 
@@ -316,6 +366,89 @@ class DshUnifiedPlugin(Star):
         if cleaned:
             logger.info(f"[dsh] 本轮清理 {cleaned} 个 umo")
 
+    # ---------- 断线补漏（轮询）----------
+
+    def _state_path(self) -> str:
+        """上次补漏的时间戳存这儿，重启后才知道要不要立刻跑一次。"""
+        try:
+            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+            base = get_astrbot_plugin_data_path()
+        except Exception:  # noqa: BLE001
+            base = os.path.join(os.path.expanduser("~"), ".astrbot_plugin_data")
+        return os.path.join(base, "dsh_unified_reconcile.json")
+
+    def _load_last_reconcile(self) -> float:
+        try:
+            with open(self._state_path(), encoding="utf-8") as f:
+                return float(json.load(f).get("last", 0))
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _save_last_reconcile(self, ts: float):
+        path = self._state_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"last": ts}, f)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[dsh] 记录补漏时间失败：{exc}")
+
+    async def _reconcile_once(self):
+        """拿 AstrBot 每个对话的最近历史，让 DSH 那边比对并补写缺的部分。
+
+        为什么按 cid 逐条来：AstrBot 的 conversation 才是权威记录，
+        桥掉线期间的消息只存在这里；DSH 缺的就是这段尾巴。
+        """
+        limit = int(self._cfg("reconcile_history_limit", 50) or 50)
+        limit = max(10, min(200, limit))
+        convs = await self._list_conv_ids()
+        if convs is None:
+            return 0
+
+        filled = 0
+        failed = 0
+        for umo, cids in convs.items():
+            if umo.startswith("webchat:"):
+                continue                     # 程序调 API 产生的，不是真实聊天
+            for cid in cids:
+                try:
+                    conv = await self.context.conversation_manager.get_conversation(umo, cid)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[dsh] 读对话 {cid[:8]} 失败：{exc}")
+                    continue
+                if conv is None:
+                    continue
+                items = _history_items(getattr(conv, "history", ""))
+                if not items:
+                    continue
+                items = items[-limit:]
+                r = await self._post("/reconcile", {"umo": umo, "cid": cid, "items": items})
+                if not r:
+                    failed += 1
+                    continue
+                n = int(r.get("appended") or 0)
+                if n:
+                    filled += n
+                    logger.info(f"[dsh] 补写 {umo} 漏掉的 {n} 条消息")
+        # 一条都没成功（桥断了 / 全 500）就别记账，下一轮立刻重试
+        if failed and not filled:
+            logger.warning(f"[dsh] 本轮补漏全部失败（{failed} 条），不记录时间")
+            return 0
+        self._last_reconcile = time.time()
+        self._save_last_reconcile(self._last_reconcile)
+        return filled
+
+    async def _reconcile_loop(self, interval: int):
+        while True:
+            try:
+                await asyncio.sleep(interval)
+                await self._reconcile_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[dsh] 补漏异常：{type(exc).__name__}: {exc}")
+
     async def _sweep_loop(self, interval: int):
         while True:
             try:
@@ -348,6 +481,40 @@ class DshUnifiedPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[dsh] 连不上 {self._base()}：{exc}")
         self._start_sweep()
+        self._start_reconcile()
+
+    def _start_reconcile(self):
+        if self._reconcile_task and not self._reconcile_task.done():
+            self._reconcile_task.cancel()
+            self._reconcile_task = None
+        if not self._cfg("reconcile_enabled", True):
+            logger.info("[dsh] 断线补漏已关闭")
+            return
+        interval = int(self._cfg("reconcile_interval_sec", 3600) or 0)
+        if interval <= 0:
+            logger.info("[dsh] 断线补漏已关闭（间隔 0）")
+            return
+        interval = max(60, interval)
+        # 桥刚连上：距上次补漏超过一个间隔就立刻跑一次，否则等下一轮
+        last = self._last_reconcile or self._load_last_reconcile()
+        due = time.time() - last >= interval
+        self._reconcile_task = asyncio.create_task(self._reconcile_loop(interval))
+        logger.info(f"[dsh] 断线补漏已启动，每 {interval} 秒")
+        if due:
+            asyncio.create_task(self._reconcile_soon())
+        else:
+            left = int(interval - (time.time() - last))
+            logger.info(f"[dsh] 距上次补漏不足一轮，{left} 秒后再跑")
+
+    async def _reconcile_soon(self):
+        # 稍等一下再跑：刚加载时 AstrBot 的会话管理器可能还没就绪
+        await asyncio.sleep(5)
+        try:
+            n = await self._reconcile_once()
+            if n:
+                logger.info(f"[dsh] 启动补漏补写 {n} 条")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[dsh] 启动补漏失败：{type(exc).__name__}: {exc}")
 
     def _start_sweep(self):
         if self._sweep_task and not self._sweep_task.done():
@@ -364,10 +531,12 @@ class DshUnifiedPlugin(Star):
     async def terminate(self):
         self._last_bot_text.clear()
         self._executed.clear()
-        if self._sweep_task and not self._sweep_task.done():
-            self._sweep_task.cancel()
-            try:
-                await self._sweep_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._sweep_task = None
+        for attr in ("_sweep_task", "_reconcile_task"):
+            task = getattr(self, attr, None)
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+                setattr(self, attr, None)
