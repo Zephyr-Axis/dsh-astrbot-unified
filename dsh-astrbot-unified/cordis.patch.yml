@@ -13,3 +13,6 @@
         astrbotTtlHours: 6             # 没删成的兜底：超过这个小时数就扫掉
         astrbotSweepMinutes: 30        # 兜底扫描间隔
         astrbotSweepByUsername: false  # 连「没前缀但归属桥接身份」的会话也清（keep 过的不该开）
+        purgeArchived: true            # 归档堆到阈值就真删（不是打标记）
+        purgeArchivedAfter: 20         # 归档超过这个数就清理
+        purgeArchivedTo: 5             # 清完只留最新的这么多条
