@@ -295,6 +295,121 @@ export function createSessionOps(ctx, mapping, config, logger) {
     return true
   }
 
+  /** 把 content 里的文本块拼起来（忽略图片等非文本块）。 */
+  function textOf(content) {
+    if (!Array.isArray(content)) return ''
+    const parts = []
+    for (const b of content) {
+      if (b?.type === 'text' && typeof b.text === 'string' && b.text) parts.push(b.text)
+    }
+    return parts.join('\n').trim()
+  }
+
+  /** 会话日志里已经写下的消息（只取正文，按时间顺序）。 */
+  function messagesOf(sessionId, limit = 50) {
+    const s = live(sessionId)
+    const log = s?.log
+    if (!Array.isArray(log)) return []
+    const out = []
+    for (const e of log) {
+      if (e?.type === 'user/message') {
+        const d = e.data || {}
+        // 只认真正的用户消息；system-reminder / runtime-context 那些注入不算
+        if ((d.source || {}).kind !== 'user') continue
+        const t = textOf(d.content)
+        if (t) out.push({ role: 'user', text: t })
+      } else if (e?.type === 'assistant/message') {
+        const t = textOf(e.data?.message?.content)
+        if (t) out.push({ role: 'assistant', text: t })
+      }
+    }
+    return limit > 0 ? out.slice(-limit) : out
+  }
+
+  /**
+   * 读某个 cid 已经记下的消息尾巴，供 AstrBot 侧比对补漏。
+   * 会话不在内存时先 resume，避免把「没挂载」误判成「没有记录」。
+   */
+  async function tailMessages(umo, cid, limit = 50) {
+    const known = mapping.get(umo, cid)
+    if (!known?.sessionId) return []
+    if (!live(known.sessionId)) {
+      // 磁盘上没有就直接返回空：不在这里 resume，
+      // 让调用方走 ensureSession（它会 resume 或重建并改写映射）
+      if (!(await existsOnDisk(known.sessionId))) return []
+      try {
+        await ctx.agents.resume({
+          resumeSessionId: known.sessionId,
+          agentOptions: defaultAgentOptions(),
+          setup: presetSetup(await resolveAgentPreset()),
+        })
+      } catch (err) {
+        logger?.warn?.('[unified] 补漏时 resume %s 失败：%s', known.sessionId, err?.message ?? err)
+        return []
+      }
+    }
+    return messagesOf(known.sessionId, limit)
+  }
+
+  /** 会话里已经用到第几轮（补写要接着编号，不能都写 1）。 */
+  function lastTurnNo(sessionId) {
+    const s = live(sessionId)
+    const log = s?.log
+    if (!Array.isArray(log)) return 0
+    let max = 0
+    for (const e of log) {
+      if (e?.type !== 'turn/start') continue
+      const n = Number(e?.data?.turn)
+      if (Number.isSafeInteger(n) && n > max) max = n
+    }
+    return max
+  }
+
+  /**
+   * 批量补写一串消息（桥掉线期间漏掉的那些）。
+   * 按顺序写，助手回复各自包成回合，编号接着会话里已有的往下排。
+   */
+  async function appendBatch(sessionId, items, { provider, model } = {}) {
+    const s = live(sessionId)
+    if (!s || typeof s.append !== 'function') throw new Error('会话不可写')
+    let turn = lastTurnNo(sessionId)
+    let written = 0
+    for (const it of items || []) {
+      const text = String(it?.text ?? '').trim()
+      if (!text) continue
+      if (it?.role === 'assistant') {
+        turn += 1
+        const step = 1
+        const src = { kind: 'model', provider: provider || 'astrbot', model: model || 'mirror' }
+        s.append('turn/start', { turn })
+        s.append('step/start', { turn, step })
+        s.append('assistant/message', {
+          turn,
+          step,
+          message: {
+            id: randomUUID(),
+            role: 'assistant',
+            source: src,
+            content: [{ type: 'text', text }],
+          },
+          stream: [],
+        }, { surfaceOp: 'append' })
+        s.append('step/end', { turn, step })
+        s.append('turn/end', { turn, reason: { kind: 'completed' } })
+      } else {
+        s.append('user/message', {
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: 'user', rpcId: randomUUID() },
+          content: [{ type: 'text', text }],
+        }, { surfaceOp: 'append' })
+      }
+      written += 1
+    }
+    if (written) await flushSession(sessionId)
+    return written
+  }
+
   /**
    * 往会话里写一条「外部来源」的消息。
    * 用 user/message + 来源提示词：模型看得到，也知道不是自己说的。
@@ -368,6 +483,7 @@ export function createSessionOps(ctx, mapping, config, logger) {
   return {
     ensureSession, appendExternal, appendResetMarker, appendAsTurn,
     appendUserMessage, archive, setTitle, flushSession,
+    tailMessages, appendBatch,
     // 已绑定 base 的版本，调用方不用自己算
     cwdFor: (umo) => cwdForUmo(umo, config.baseCwd || config.cwd || process.cwd()),
   }
