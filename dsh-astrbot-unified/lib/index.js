@@ -273,7 +273,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -479,6 +479,63 @@ export function apply(ctx, rawConfig = {}) {
             }
           }
           return json(res, 200, { ok, sessionId: target, dropped })
+        }
+
+        // 补漏：AstrBot 把某个 cid 最近的完整消息发过来，DSH 比对尾巴后补写缺的。
+        //
+        // 为什么需要：桥掉线（App 被系统杀、AstrBot 重启）期间的聊天不会推过来，
+        // DSH 这边就缺一段记录。恢复后按锚点补，比整段重放安全得多。
+        if (req.method === 'POST' && url.pathname === '/reconcile') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const umo = String(body?.umo || '').trim()
+          const cid = String(body?.cid || '').trim()
+          const items = Array.isArray(body?.items) ? body.items : []
+          if (!umo || !cid) return json(res, 400, { ok: false, error: 'umo 和 cid 必填' })
+          if (!items.length) return json(res, 200, { ok: true, appended: 0, reason: 'no-items' })
+
+          const known = mapping.get(umo, cid)
+          if (!known?.sessionId) {
+            // 还没建过会话：整段写进去，相当于补一份完整历史
+            const { sessionId } = await ops.ensureSession(umo, cid, { cwd: body.cwd })
+            const n = await ops.appendBatch(sessionId, items, { provider: 'astrbot', model: config.sourceTag })
+            return json(res, 200, { ok: true, sessionId, appended: n, reason: 'new-session' })
+          }
+
+          let sessionId = known.sessionId
+          const tail = await ops.tailMessages(umo, cid, Number(body.tailLimit) || 50)
+          // 锚点：DSH 尾巴里最后一条，在 AstrBot 历史里从后往前找它的位置
+          let start = 0
+          if (tail.length) {
+            const last = tail[tail.length - 1]
+            let idx = -1
+            for (let i = items.length - 1; i >= 0; i -= 1) {
+              const it = items[i]
+              if (String(it?.role) === last.role && String(it?.text ?? '').trim() === last.text) {
+                idx = i
+                break
+              }
+            }
+            if (idx < 0) {
+              // 对不上锚点就不动，免得把整段历史重写一遍
+              return json(res, 200, {
+                ok: true, sessionId, appended: 0,
+                reason: 'no-anchor', tail: last,
+              })
+            }
+            start = idx + 1
+          }
+          const missing = items.slice(start)
+          if (!missing.length) {
+            return json(res, 200, { ok: true, sessionId, appended: 0, reason: 'in-sync' })
+          }
+          // 会话可能只在磁盘上，先挂回内存。
+          // 必须用 ensureSession 返回的 id：resume 失败时它会重建一条新会话并改写映射，
+          // 还用旧的 id 写就会「会话不可写」（实测踩到）。
+          const ensured = await ops.ensureSession(umo, cid, { cwd: body.cwd })
+          sessionId = ensured.sessionId
+          const n = await ops.appendBatch(sessionId, missing, { provider: 'astrbot', model: config.sourceTag })
+          if (n) logger.info?.('[unified] 补写 %s 漏掉的 %d 条消息', umo, n)
+          return json(res, 200, { ok: true, sessionId, appended: n, reason: 'backfilled' })
         }
 
         // ---------- 反向调 AstrBot ----------
