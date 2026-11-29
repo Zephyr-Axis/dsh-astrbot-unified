@@ -106,7 +106,7 @@ AstrBot 侧：
 
 ## 它解决什么
 
-四个能力，一个插件搞定。
+五个能力，一个插件搞定。
 
 ### 1. AstrBot 的 LLM 自主调用 DSH
 
@@ -228,6 +228,23 @@ AstrBot 每个 conversation 的最近历史  ──▶  POST /reconcile
 AstrBot 历史里每条用户消息后面会挂一段 `<system_reminder>`（时间、昵称），
 补漏时会剥掉，写进 DSH 的只有正文。
 
+### 5. 归档清理
+
+**归档只是打标记，文件还在磁盘上**——长期跑下来会越积越多。所以：
+
+- 桥判定「AstrBot 那边删了对话」时，**直接删**，不再只是归档
+- 删除走引擎自带的通道 `sessionPersistence.dshGoDeletion.delete`：
+  先摘 agent、写 tombstone、再删文件，顺手清项目缓存 / 搜索索引 / 工作区引用。
+  自己 `rm` 目录会留下「索引里有、文件没了」的坏状态，不能那么干
+- 归档数量超过 `purgeArchivedAfter`（默认 20）时，从最旧的开始删到只剩
+  `purgeArchivedTo`（默认 5）条。**这项默认关**，要开就把 `purgeArchived` 设成 `true`
+- 引擎没有删除通道（旧版本）时自动退回归档，不会卡住
+
+```
+归档 23 条，after=20 keep=5
+  → 删掉最旧的 18 条，留最新 5 条
+```
+
 
 ## 安装
 
@@ -306,6 +323,9 @@ cd dsh-astrbot-unified
 | `astrbotTtlHours` | `6` | 兜底：漏掉的临时会话超过这个小时数就扫掉 |
 | `astrbotSweepMinutes` | `30` | 兜底扫描间隔 |
 | `astrbotSweepByUsername` | `false` | 兜底时是否连「没前缀、但归属桥接身份」的会话一起清 |
+| `purgeArchived` | `false` | 归档堆到阈值就真删（默认关） |
+| `purgeArchivedAfter` | `20` | 归档超过这个数就清理 |
+| `purgeArchivedTo` | `5` | 清完只留最新的这么多条 |
 
 目录结构：
 
@@ -348,7 +368,7 @@ cd dsh-astrbot-unified
 | POST | `/inbound` | 执行任务，SSE 回传：`{umo, text}` |
 | POST | `/append` | 写一条消息：`{umo, cid, role, text}` |
 | POST | `/reset` | 标记上下文作废：`{umo, cid}` |
-| POST | `/archive` | 按映射归档单条：`{umo, cid}` 或 `{sessionId}` |
+| POST | `/archive` | 删掉单条会话：`{umo, cid}` 或 `{sessionId}`（引擎有删除通道就真删，没有才归档） |
 | POST | `/archive-umo` | **清空整个群**：`{umo}`，含孤儿会话 + 空工作区 |
 | POST | `/clean-orphans` | 清理所有孤儿会话 |
 | POST | `/astrbot/ask` | 问 AstrBot 的 LLM，**问完自动删掉那条 conversation** |
@@ -357,6 +377,8 @@ cd dsh-astrbot-unified
 | POST | `/astrbot/drop` | 按 sessionId 删一条：`{sessionId, username?}` |
 | GET | `/astrbot/binds` | 看长期会话都绑在哪条 DSH 会话上 |
 | POST | `/astrbot/drop-bound` | DSH 会话没了 → 删它名下所有 AstrBot 会话 |
+| GET | `/archived` | 看归档现状（条数、阈值、是否开着自动清理） |
+| POST | `/purge-archived` | 立刻清一次归档：`{after, keep}`，不传用配置值 |
 
 ## 实现上的坑
 
