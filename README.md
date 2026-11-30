@@ -351,7 +351,9 @@ cd dsh-astrbot-unified
 | POST | `/archive-umo` | **清空整个群**：`{umo}`，含孤儿会话 + 空工作区 |
 | POST | `/clean-orphans` | 清理所有孤儿会话（只动 qq/ 下的） |
 | POST | `/purge` | 批量删：`{sessionIds:[...]}`，逐条返回结果 |
-| GET | `/trash` | 看回收站（每次删除前的自动备份） |
+| GET | `/trash` | 看回收站（保留 30 天） |
+| POST | `/trash/restore` | 还原：`{name}` 或 `{sessionId}` |
+| POST | `/trash/sweep` | 清回收站：`{keepDays}`，0 = 全清 |
 | POST | `/clean-workspaces` | 清空工作区：`{dryRun}`，默认干跑，只删 qq/ 下没有会话的 |
 | POST | `/astrbot/ask` | 问 AstrBot 的 LLM，**问完自动删掉那条 conversation** |
 | GET | `/astrbot/conversations` | 看 AstrBot 那边有哪些会话，标出没清掉的临时会话 |
@@ -458,8 +460,22 @@ sessionPersistence.list() 里的 header  ← 磁盘索引
 
 三层都拿不到才判 `unknown-owner`。
 
-另外**每次删除前都会自动备份**到 `~/.dsh/dsh-astrbot-unified/trash/`，
-删错了还能捞回来（`GET /trash` 能看到）。
+### 回收站（保留 30 天）
+
+每次删除前，会话目录会先进回收站 `~/.dsh/dsh-astrbot-unified/trash/`：
+
+```
+session-<id>__<删除时间戳>/
+  session.v4.jsonl.zstd
+  .trash.json          ← { sessionId, bucket, deletedAt }
+```
+
+- 有引擎删除通道时是**复制**（引擎自己删原文件），没有时是**搬运**
+- 保留 30 天，每天自动清一次超期的
+- 还原：`POST /trash/restore {"sessionId":"..."}` —— 会同时清掉 tombstone，
+  否则引擎的 `assertAdmit` 会以 not-found 拒绝，会话永远打不开
+- 还原后需要重启 dsh web 才能看到
+- 原处可能留着引擎删剩的空壳目录（只有 `session.lock`），还原时会自动清掉
 
 ### 11. 真删要走引擎的删除通道
 
