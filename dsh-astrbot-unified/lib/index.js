@@ -273,7 +273,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge', 'trash'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge', 'trash', 'clean-workspaces'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -530,7 +530,32 @@ export function apply(ctx, rawConfig = {}) {
           return json(res, 200, { ok: true, total: ids.length, deleted: okCount, results })
         }
 
-        // 手动触发归档清理（不传参就用配置里的阈值）        // 看回收站里有什么（删除前的自动备份）
+        // 手动触发归档清理（不传参就用配置里的阈值）        // 清理空工作区：没有会话、且路径在 qq/ 下面的才删（走引擎的 workspaceRegistry.delete）
+        if (req.method === 'POST' && url.pathname === '/clean-workspaces') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const dryRun = body.dryRun !== false      // 默认干跑，防手滑
+          const removed = []
+          const kept = []
+          try {
+            const reg = ctx.workspaceRegistry
+            for (const ws of await (reg?.list?.() ?? [])) {
+              const path = String(ws?.path || '')
+              const empty = (ws?.sessionIds?.length ?? 0) === 0
+              const mine = ops.ownsSession({ header: { cwd: path } })
+              if (!empty || !mine) { kept.push({ path, empty, mine }); continue }
+              if (dryRun) { removed.push({ path, dryRun: true }); continue }
+              if (typeof reg.delete === 'function') {
+                await reg.delete(ws.id)
+                removed.push({ path, deleted: true })
+              }
+            }
+          } catch (err) {
+            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
+          }
+          return json(res, 200, { ok: true, dryRun, removed, kept, count: removed.length })
+        }
+
+        // 看回收站里有什么（删除前的自动备份）
         if (req.method === 'GET' && url.pathname === '/trash') {
           try {
             const dir = join(dataDir(), 'trash')
