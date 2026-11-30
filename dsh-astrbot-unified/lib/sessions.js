@@ -1,7 +1,10 @@
 // 会话操作：按 cid 找/建 DSH 会话、归档、注入消息。
 import { randomUUID } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
+import { cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { join, basename } from 'node:path'
+import { homedir } from 'node:os'
+
+function dshHome() { return process.env.DSH_HOME || join(homedir(), '.dsh') }
 
 const SOURCE_KIND = 'astrbot-mirror'
 
@@ -266,11 +269,32 @@ export function createSessionOps(ctx, mapping, config, logger) {
     return true
   }
 
+  /** 会话日志里已经用到第几轮。 */
+  function lastTurnNo(sessionId) {
+    const s = live(sessionId)
+    const log = s?.log
+    if (!Array.isArray(log)) return 0
+    let max = 0
+    for (const e of log) {
+      if (e?.type !== 'turn/start') continue
+      const n = Number(e?.data?.turn)
+      if (Number.isSafeInteger(n) && n > max) max = n
+    }
+    return max
+  }
+
   async function appendAsTurn(sessionId, { text, turnNo, provider, model }) {
     const s = live(sessionId)
     if (!s || typeof s.append !== 'function') throw new Error('会话不可写')
 
-    const turn = Number.isSafeInteger(turnNo) ? turnNo : 1
+    // 必须接着日志里最后一轮往下编号。
+    // 镜像的两次请求（用户消息 / 助手回复）之间没有活着的回合对象，
+    // 调用方传进来的 turnNo 永远是 1；照写会让日志变成
+    //   turn/start{turn:1} ... turn/end{turn:1} → turn/start{turn:1} ...
+    // 引擎重放时判定「turn/start 没有打开预期的那一轮」→ 整个会话被判为 corrupt
+    // → resume 失败 → ensureSession 重建新会话，于是同一个群越聊越多会话。
+    const fromLog = lastTurnNo(sessionId) + 1
+    const turn = Math.max(fromLog, Number.isSafeInteger(turnNo) && turnNo > 0 ? turnNo : 0)
     const step = 1
     // 关键：assistant/message 的校验强制要求 source.kind === 'model' + provider/model。
     // 标成外部来源会被拒（实测），所以这里如实记成「AstrBot 那边的模型产出的」。
@@ -349,20 +373,6 @@ export function createSessionOps(ctx, mapping, config, logger) {
       }
     }
     return messagesOf(known.sessionId, limit)
-  }
-
-  /** 会话里已经用到第几轮（补写要接着编号，不能都写 1）。 */
-  function lastTurnNo(sessionId) {
-    const s = live(sessionId)
-    const log = s?.log
-    if (!Array.isArray(log)) return 0
-    let max = 0
-    for (const e of log) {
-      if (e?.type !== 'turn/start') continue
-      const n = Number(e?.data?.turn)
-      if (Number.isSafeInteger(n) && n > max) max = n
-    }
-    return max
   }
 
   /**
@@ -451,6 +461,193 @@ export function createSessionOps(ctx, mapping, config, logger) {
   }
 
   /**
+   * 这个会话归不归本插件管？
+   *
+   * 只有 cwd 落在 `<baseCwd>/qq/` 下面的才是桥建出来的会话。
+   * 其它工作区的会话（用户自己的项目对话）一律不许碰——
+   * 之前用「mapping 里没有」当判据，把 /root/workspace 下的正常对话误删了。
+   */
+  function ownsSession(session) {
+    const base = config.baseCwd || config.cwd || process.cwd()
+    const root = join(base, 'qq')
+    const cwd = String(session?.header?.cwd ?? session?.cwd ?? '')
+    if (!cwd) return false
+    const norm = cwd.replace(/\\/g, '/').replace(/\/+$/, '')
+    const rootNorm = root.replace(/\\/g, '/').replace(/\/+$/, '')
+    return norm === rootNorm || norm.startsWith(`${rootNorm}/`)
+  }
+
+  /**
+   * 从桶目录名反推 cwd。
+   *
+   * 桶名是 cwd 把 `/` 换成 `-` 得到的，例如
+   *   --root-workspace-qq-groups-303582303--  →  /root/workspace/qq/groups/303582303
+   * 日志损坏 / 只在磁盘上 / 已经不在 list() 里时，这是唯一还能拿到 cwd 的办法。
+   * 反推不出来就返回空串，调用方据此拒绝操作（fail-closed）。
+   */
+  function cwdFromBucket(dir) {
+    const name = basename(String(dir || ''))
+    if (!name.startsWith('--') || !name.endsWith('--')) return ''
+    const inner = name.slice(2, -2)
+    if (!inner) return ''
+    return '/' + inner.split('-').filter(Boolean).join('/')
+  }
+
+  /** 从磁盘/内存里找一个会话的 header（用来判断归属）。 */
+  async function headerOf(sessionId) {
+    try {
+      const live = ctx.sessions?.get?.(sessionId)
+      if (live?.header) return live.header
+    } catch { /* ignore */ }
+    try {
+      const snaps = await ctx.sessionPersistence?.list?.()
+      const hit = (snaps || []).find((x) => (x?.header?.id ?? x?.id) === sessionId)
+      if (hit?.header) return hit.header
+    } catch { /* ignore */ }
+    // 兜底：按目录找，从桶名反推 cwd
+    try {
+      const root = join(dshHome(), 'sessions')
+      for (const bucket of await readdir(root)) {
+        const dir = join(root, bucket, sessionId)
+        try {
+          const st = await stat(dir)
+          if (!st.isDirectory()) continue
+        } catch { continue }
+        return { id: sessionId, cwd: cwdFromBucket(bucket) }
+      }
+    } catch { /* ignore */ }
+    return null
+  }
+
+  /**
+   * 判断能不能动这个会话：**拿不准就拒绝**。
+   *
+   * 之前是 `if (header && !owns) refuse`——header 拿不到时直接放行，
+   * 于是删掉了别的项目的对话。现在改成三态：
+   *   true  → 确认是本插件的，可以动
+   *   false → 确认不是，拒绝
+   *   null  → 查不出来，也拒绝（fail-closed）
+   */
+  async function canTouch(sessionId) {
+    const header = await headerOf(sessionId)
+    if (!header) return { ok: false, reason: 'unknown-owner', cwd: '' }
+    if (!ownsSession({ header })) return { ok: false, reason: 'out-of-scope', cwd: header.cwd }
+    return { ok: true, cwd: header.cwd }
+  }
+
+  /**
+   * 删除前把会话目录复制一份到回收站。
+   * 失败不影响删除（只记日志）——回收站是保险，不是前置条件。
+   */
+  async function backupToTrash(sessionId) {
+    try {
+      const root = join(dshHome(), 'sessions')
+      const trash = join(dshHome(), 'dsh-astrbot-unified', 'trash')
+      for (const bucket of await readdir(root)) {
+        const dir = join(root, bucket, sessionId)
+        try {
+          const st = await stat(dir)
+          if (!st.isDirectory()) continue
+        } catch { continue }
+        const dest = join(trash, `${sessionId}-${Date.now()}`)
+        await mkdir(trash, { recursive: true })
+        await cp(dir, dest, { recursive: true })
+        logger?.info?.('[unified] 删除前已备份 %s → %s', sessionId, dest)
+        return dest
+      }
+    } catch (err) {
+      logger?.warn?.('[unified] 备份 %s 到回收站失败：%s', sessionId, err?.message ?? err)
+    }
+    return null
+  }
+
+  /**
+   * 强删：连引擎都读不了这个会话（日志损坏）时，按文件层面清理。
+   *
+   * 什么时候用：镜像早期把 turn 编号写成常量 1，日志里出现
+   *   turn/start{turn:1} → turn/end{turn:1} → turn/start{turn:1}
+   * 引擎重放时判「turn/start 没有打开预期的那一轮」，整个会话被判 corrupt，
+   * `dshGoDeletion.delete` 连读都读不进去，直接拒。这种会话在界面上删不掉。
+   *
+   * 清理顺序：先摘工作区引用（界面立刻消失），再删文件，最后清派生数据。
+   * 只删调用方明确点名的那个 sessionId，绝不按目录批量扫。
+   */
+  async function forcePurge(sessionId, { force = false } = {}) {
+    if (!force) {
+      const own = await canTouch(sessionId)
+      if (!own.ok) {
+        return {
+          deleted: false, reason: own.reason,
+          hint: own.reason === 'unknown-owner'
+            ? '查不到这个会话的 cwd，为安全起见不删。确认要删就带 force:true'
+            : `会话 cwd 是 ${own.cwd}，不在 <baseCwd>/qq/ 下面，本插件不删`,
+        }
+      }
+    }
+    const root = join(dshHome(), 'sessions')
+    const dirs = []
+    try {
+      for (const bucket of await readdir(root)) {
+        const dir = join(root, bucket, sessionId)
+        if (basename(dir) !== sessionId) continue
+        try {
+          const st = await stat(dir)
+          if (st.isDirectory()) dirs.push(dir)
+        } catch { /* 不存在就算了 */ }
+      }
+    } catch (err) {
+      return { deleted: false, reason: `列会话目录失败：${err?.message ?? err}` }
+    }
+
+    // 1) 先把界面上的引用摘掉
+    try {
+      const reg = ctx.workspaceRegistry
+      for (const ws of await (reg?.list?.() ?? [])) {
+        if (!ws?.sessionIds?.includes?.(sessionId)) continue
+        if (typeof ws.detachSession === 'function') await ws.detachSession(sessionId)
+      }
+      if (typeof reg?.unarchiveSession === 'function') {
+        try { await reg.unarchiveSession(sessionId) } catch { /* 没归档过 */ }
+      }
+    } catch (err) {
+      logger?.warn?.('[unified] 强删时摘工作区引用失败：%s', err?.message ?? err)
+    }
+
+    // 2) 先挪进回收站（可手动恢复），再删
+    const trash = join(dshHome(), 'dsh-astrbot-unified', 'trash')
+    let trashed = 0
+    for (const dir of dirs) {
+      const dest = join(trash, `${sessionId}-${Date.now()}`)
+      try {
+        await mkdir(trash, { recursive: true })
+        await rename(dir, dest)
+        trashed += 1
+        logger?.info?.('[unified] 会话 %s 已移入回收站 %s', sessionId, dest)
+      } catch (err) {
+        // 挪不动就直接删（跨文件系统等）
+        logger?.warn?.('[unified] 移入回收站失败，直接删 %s：%s', dir, err?.message ?? err)
+        try { await rm(dir, { recursive: true, force: true }) }
+        catch (e) { logger?.warn?.('[unified] 强删 %s 失败：%s', dir, e?.message ?? err) }
+      }
+    }
+
+    // 3) 清派生数据
+    const forget = async (svc) => {
+      try {
+        if (typeof svc?.dshGoForget === 'function') await svc.dshGoForget(sessionId)
+      } catch { /* 服务可能没装，忽略 */ }
+    }
+    await forget(ctx.get?.('sessionProjectionCache'))
+    await forget(ctx.get?.('sessionQuery'))
+    try {
+      const cachePath = join(dshHome(), 'storages', 'session_projcache', 'sessions', `${sessionId}.json`)
+      await rm(cachePath, { force: true })
+    } catch { /* ignore */ }
+
+    return { deleted: true, via: 'force', dirs: dirs.length, trashed }
+  }
+
+  /**
    * 直接删除会话（不走归档）。
    *
    * 优先用引擎自带的删除通道 `sessionPersistence.dshGoDeletion.delete`：
@@ -459,7 +656,20 @@ export function createSessionOps(ctx, mapping, config, logger) {
    *
    * 返回 { deleted, reason?, via?, alreadyGone?, archived? }
    */
-  async function purge(sessionId) {
+  async function purge(sessionId, { force = false } = {}) {
+    // 0) 归属检查（fail-closed）：查不出来 / 不是 qq/ 下的一律拒绝
+    if (!force) {
+      const own = await canTouch(sessionId)
+      if (!own.ok) {
+        logger?.warn?.('[unified] 拒绝删除 %s：%s（cwd=%s）', sessionId, own.reason, own.cwd || '未知')
+        return {
+          deleted: false, reason: own.reason,
+          hint: own.reason === 'unknown-owner'
+            ? '查不到这个会话的 cwd，为安全起见不删。确认要删就带 force:true'
+            : `会话 cwd 是 ${own.cwd}，不在 <baseCwd>/qq/ 下面，本插件不删`,
+        }
+      }
+    }
     // 1) 先把 agent 摘掉，否则删除通道会以 writer-held 拒绝
     try {
       const agent = ctx.agents?.get?.(sessionId)
@@ -475,7 +685,11 @@ export function createSessionOps(ctx, mapping, config, logger) {
       logger?.warn?.('[unified] 删除前摘除 agent %s 失败：%s', sessionId, err?.message ?? err)
     }
 
-    // 2) 走引擎的删除通道
+    // 2) 走引擎的删除通道前，先把会话文件复制一份到回收站
+    //    （seam 会直接删文件，事后没法恢复；拷一份成本很低）
+    await backupToTrash(sessionId)
+
+    // 3) 走引擎的删除通道
     const seam = ctx.sessionPersistence?.dshGoDeletion
     if (seam && typeof seam.delete === 'function') {
       // cleanup 要交给各服务自己收尾：项目缓存 / 搜索索引 / 工作区引用，
@@ -496,7 +710,28 @@ export function createSessionOps(ctx, mapping, config, logger) {
         const code = err?.code ?? ''
         if (code === 'not-found') return { deleted: true, via: 'seam', alreadyGone: true }
         logger?.warn?.('[unified] 删除 %s 失败（%s）：%s', sessionId, code || 'unknown', err?.message ?? err)
-        return { deleted: false, reason: code || String(err?.message ?? err) }
+        // 常见拒绝原因：
+        //   writer-held     —— agent 还挂着（上面摘除失败）
+        //   session-active  —— 会话里有 active 的 goal，或还有活着的回合
+        //   session-related —— 是 subagent 会话，或挂着定时任务
+        // 这些都退一步：先归档把界面上的引用摘掉，文件留给用户手动处理。
+        const msg = String(err?.message ?? err)
+        // 日志损坏（corrupt）：引擎读不进去，只能按文件强删
+        if (/corrupt|SessionFormatError|does not open the expected turn/i.test(msg)) {
+          logger?.warn?.('[unified] %s 日志损坏，改走强删', sessionId)
+          const r = await forcePurge(sessionId)
+          return { ...r, reason: 'corrupt', engineError: msg.slice(0, 200) }
+        }
+        const archived = await archive(sessionId)
+        return {
+          deleted: false,
+          reason: code || msg,
+          archived,
+          hint: code === 'session-active' ? '会话里有正在进行的回合或目标，先停掉再删'
+            : code === 'writer-held' ? '会话还被 agent 占着，重启 dsh web 后再试'
+            : code === 'session-related' ? '这是子代理会话或挂着定时任务，不能单独删'
+            : undefined,
+        }
       }
     }
 
@@ -538,7 +773,7 @@ export function createSessionOps(ctx, mapping, config, logger) {
 
   return {
     ensureSession, appendExternal, appendResetMarker, appendAsTurn,
-    appendUserMessage, archive, setTitle, flushSession, purge,
+    appendUserMessage, archive, setTitle, flushSession, purge, forcePurge, ownsSession, headerOf, canTouch, cwdFromBucket, backupToTrash,
     tailMessages, appendBatch,
     // 已绑定 base 的版本，调用方不用自己算
     cwdFor: (umo) => cwdForUmo(umo, config.baseCwd || config.cwd || process.cwd()),
