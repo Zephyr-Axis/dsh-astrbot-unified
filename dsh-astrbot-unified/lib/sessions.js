@@ -1,7 +1,7 @@
 // 会话操作：按 cid 找/建 DSH 会话、归档、注入消息。
-import { randomUUID } from 'node:crypto'
-import { cp, mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
-import { join, basename } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { join, basename, dirname } from 'node:path'
 import { homedir } from 'node:os'
 
 function dshHome() { return process.env.DSH_HOME || join(homedir(), '.dsh') }
@@ -535,30 +535,178 @@ export function createSessionOps(ctx, mapping, config, logger) {
     return { ok: true, cwd: header.cwd }
   }
 
+  // ---------- 回收站 ----------
+  //
+  // 删除前把会话目录**搬**进 trash/，而不是复制后删。
+  // 好处：删除失败时文件还在 trash 里可以还原；删除成功也不占双份空间。
+  // 保留 30 天，超期由 sweepTrash() 清掉。
+
+  const TRASH_KEEP_DAYS = 30
+
+  function trashDir() { return join(dshHome(), 'dsh-astrbot-unified', 'trash') }
+
+  /** 回收站条目名：<sessionId>__<时间戳>，带元数据方便还原。 */
+  function trashName(sessionId) { return `${sessionId}__${Date.now()}` }
+
   /**
-   * 删除前把会话目录复制一份到回收站。
-   * 失败不影响删除（只记日志）——回收站是保险，不是前置条件。
+   * 把会话目录搬进回收站（不是复制）。
+   * 返回 { dest, meta } —— dest 是回收站里的目录；搬不动返回 null。
    */
-  async function backupToTrash(sessionId) {
+  async function moveToTrash(sessionId, meta = {}) {
+    const root = join(dshHome(), 'sessions')
     try {
-      const root = join(dshHome(), 'sessions')
-      const trash = join(dshHome(), 'dsh-astrbot-unified', 'trash')
       for (const bucket of await readdir(root)) {
         const dir = join(root, bucket, sessionId)
         try {
           const st = await stat(dir)
           if (!st.isDirectory()) continue
         } catch { continue }
-        const dest = join(trash, `${sessionId}-${Date.now()}`)
-        await mkdir(trash, { recursive: true })
-        await cp(dir, dest, { recursive: true })
-        logger?.info?.('[unified] 删除前已备份 %s → %s', sessionId, dest)
+        const dest = join(trashDir(), trashName(sessionId))
+        await mkdir(trashDir(), { recursive: true })
+        await rename(dir, dest)
+        await writeFile(join(dest, '.trash.json'), JSON.stringify({
+          sessionId,
+          bucket,
+          deletedAt: Date.now(),
+          ...meta,
+        }, null, 2))
+        logger?.info?.('[unified] %s 已移入回收站', sessionId)
         return dest
       }
     } catch (err) {
-      logger?.warn?.('[unified] 备份 %s 到回收站失败：%s', sessionId, err?.message ?? err)
+      logger?.warn?.('[unified] 移入回收站失败 %s：%s', sessionId, err?.message ?? err)
     }
     return null
+  }
+
+  /**
+   * 删除前先留一份到回收站。
+   * 走引擎删除通道时会直接删文件，所以这里必须先搬走——
+   * 搬走了引擎就找不到文件（会报 not-found），那就先复制一份再让引擎删。
+   * 两条路：
+   *   viaSeam=true  → 复制（引擎自己删原文件）
+   *   viaSeam=false → 直接搬（我们自己删）
+   */
+  async function backupToTrash(sessionId, { viaSeam = false } = {}) {
+    if (!viaSeam) return moveToTrash(sessionId)
+    const root = join(dshHome(), 'sessions')
+    try {
+      for (const bucket of await readdir(root)) {
+        const dir = join(root, bucket, sessionId)
+        try {
+          const st = await stat(dir)
+          if (!st.isDirectory()) continue
+        } catch { continue }
+        const dest = join(trashDir(), trashName(sessionId))
+        await mkdir(trashDir(), { recursive: true })
+        await cp(dir, dest, { recursive: true })
+        await writeFile(join(dest, '.trash.json'), JSON.stringify({
+          sessionId, bucket, deletedAt: Date.now(), viaSeam: true,
+        }, null, 2))
+        return dest
+      }
+    } catch (err) {
+      logger?.warn?.('[unified] 备份到回收站失败 %s：%s', sessionId, err?.message ?? err)
+    }
+    return null
+  }
+
+  /** 列出回收站。 */
+  async function listTrash() {
+    const dir = trashDir()
+    let names = []
+    try { names = await readdir(dir) } catch { return [] }
+    const out = []
+    for (const name of names) {
+      const full = join(dir, name)
+      try {
+        const st = await stat(full)
+        if (!st.isDirectory()) continue
+        let meta = {}
+        try { meta = JSON.parse(await readFile(join(full, '.trash.json'), 'utf8')) } catch { /* 老条目没元数据 */ }
+        let bytes = 0
+        for (const f of await readdir(full)) {
+          try { bytes += (await stat(join(full, f))).size } catch { /* ignore */ }
+        }
+        const deletedAt = meta.deletedAt ?? st.mtimeMs
+        const ageDays = (Date.now() - deletedAt) / 86400000
+        out.push({
+          name,
+          sessionId: meta.sessionId ?? name.split('__')[0],
+          deletedAt,
+          ageDays: Math.round(ageDays * 10) / 10,
+          bytes,
+          expiresInDays: Math.max(0, Math.round((TRASH_KEEP_DAYS - ageDays) * 10) / 10),
+        })
+      } catch { /* 跳过坏条目 */ }
+    }
+    out.sort((a, b) => b.deletedAt - a.deletedAt)
+    return out
+  }
+
+  /**
+   * 从回收站还原一个会话。
+   *
+   * 还原到原桶目录下，并清掉 tombstone —— 否则引擎的 assertAdmit 会以
+   * not-found 拒绝，会话永远打不开。
+   */
+  async function restoreFromTrash(name) {
+    const src = join(trashDir(), basename(String(name)))
+    let meta = {}
+    try {
+      const st = await stat(src)
+      if (!st.isDirectory()) return { ok: false, error: '回收站里没有这一条' }
+      try { meta = JSON.parse(await readFile(join(src, '.trash.json'), 'utf8')) } catch { /* ignore */ }
+    } catch {
+      return { ok: false, error: '回收站里没有这一条' }
+    }
+    const sessionId = meta.sessionId ?? basename(String(name)).split('__')[0]
+    const bucket = meta.bucket ?? `--${String(meta.cwd || '').replace(/^\/+/, '').replace(/[\/]+/g, '-')}--`
+    if (!bucket || !bucket.startsWith('--')) return { ok: false, error: '不知道还原到哪个目录' }
+
+    const dest = join(dshHome(), 'sessions', bucket, sessionId)
+    try {
+      await mkdir(join(dshHome(), 'sessions', bucket), { recursive: true })
+      // 引擎删完会在原处留一个空壳目录（只有 session.lock），
+      // 那不是冲突——里面没日志就可以直接覆盖。
+      try {
+        const st = await stat(dest)
+        if (st.isDirectory()) {
+          const left = await readdir(dest)
+          const hasLog = left.some((f) => f.startsWith('session.v') || f.endsWith('.jsonl') || f.endsWith('.zstd'))
+          if (hasLog) return { ok: false, error: '目标目录里已有会话日志，先确认没冲突' }
+          await rm(dest, { recursive: true, force: true })   // 只有 lock，清掉
+        }
+      } catch { /* 不存在，正常 */ }
+      // 还原前先清 tombstone，否则引擎会拒绝加载
+      const marker = join(dshHome(), 'sessions', '.dsh-go-lifecycle',
+        createHash('sha256').update(sessionId).digest('hex'), 'deleted.json')
+      try { await rm(marker, { force: true }) } catch { /* ignore */ }
+      await rename(src, dest)
+      await rm(join(dest, '.trash.json'), { force: true })
+      logger?.info?.('[unified] 从回收站还原 %s → %s', sessionId, dest)
+      return { ok: true, sessionId, path: dest, needRestart: true }
+    } catch (err) {
+      return { ok: false, error: String(err?.message ?? err) }
+    }
+  }
+
+  /** 清掉超过保留期的回收站条目。 */
+  async function sweepTrash({ keepDays = TRASH_KEEP_DAYS } = {}) {
+    const items = await listTrash()
+    const removed = []
+    for (const it of items) {
+      // keepDays=0 表示全清（手动清空回收站）
+      if (keepDays > 0 && it.ageDays <= keepDays) continue
+      try {
+        await rm(join(trashDir(), it.name), { recursive: true, force: true })
+        removed.push(it.name)
+      } catch (err) {
+        logger?.warn?.('[unified] 清理回收站 %s 失败：%s', it.name, err?.message ?? err)
+      }
+    }
+    if (removed.length) logger?.info?.('[unified] 回收站清理 %d 条（超过 %d 天）', removed.length, keepDays)
+    return { scanned: items.length, removed }
   }
 
   /**
@@ -613,21 +761,19 @@ export function createSessionOps(ctx, mapping, config, logger) {
       logger?.warn?.('[unified] 强删时摘工作区引用失败：%s', err?.message ?? err)
     }
 
-    // 2) 先挪进回收站（可手动恢复），再删
-    const trash = join(dshHome(), 'dsh-astrbot-unified', 'trash')
+    // 2) 先挪进回收站（30 天内可还原），挪不动才真删
     let trashed = 0
     for (const dir of dirs) {
-      const dest = join(trash, `${sessionId}-${Date.now()}`)
+      const dest = await moveToTrash(sessionId, { bucket: basename(dirname(dir)), force: true })
+      if (dest) { trashed += 1; continue }
+      // 跨文件系统等极端情况：复制到回收站再删原目录
       try {
-        await mkdir(trash, { recursive: true })
-        await rename(dir, dest)
-        trashed += 1
-        logger?.info?.('[unified] 会话 %s 已移入回收站 %s', sessionId, dest)
+        const fallback = await backupToTrash(sessionId, { viaSeam: true })
+        if (fallback) trashed += 1
+        else logger?.warn?.('[unified] %s 无法进回收站，直接删除', dir)
+        await rm(dir, { recursive: true, force: true })
       } catch (err) {
-        // 挪不动就直接删（跨文件系统等）
-        logger?.warn?.('[unified] 移入回收站失败，直接删 %s：%s', dir, err?.message ?? err)
-        try { await rm(dir, { recursive: true, force: true }) }
-        catch (e) { logger?.warn?.('[unified] 强删 %s 失败：%s', dir, e?.message ?? err) }
+        logger?.warn?.('[unified] 强删 %s 失败：%s', dir, err?.message ?? err)
       }
     }
 
@@ -685,13 +831,14 @@ export function createSessionOps(ctx, mapping, config, logger) {
       logger?.warn?.('[unified] 删除前摘除 agent %s 失败：%s', sessionId, err?.message ?? err)
     }
 
-    // 2) 走引擎的删除通道前，先把会话文件复制一份到回收站
-    //    （seam 会直接删文件，事后没法恢复；拷一份成本很低）
-    await backupToTrash(sessionId)
+    // 2) 先留一份到回收站。
+    //    有引擎删除通道时用「复制」（引擎自己删原文件），没有时用「搬运」。
+    const seam = ctx.sessionPersistence?.dshGoDeletion
+    const hasSeam = !!(seam && typeof seam.delete === 'function')
+    await backupToTrash(sessionId, { viaSeam: hasSeam })
 
     // 3) 走引擎的删除通道
-    const seam = ctx.sessionPersistence?.dshGoDeletion
-    if (seam && typeof seam.delete === 'function') {
+    if (hasSeam) {
       // cleanup 要交给各服务自己收尾：项目缓存 / 搜索索引 / 工作区引用，
       // 少一个都会留下「索引里有、文件没了」的残留。
       const forget = (svc) => (typeof svc?.dshGoForget === 'function' ? svc.dshGoForget(sessionId) : undefined)
@@ -774,6 +921,7 @@ export function createSessionOps(ctx, mapping, config, logger) {
   return {
     ensureSession, appendExternal, appendResetMarker, appendAsTurn,
     appendUserMessage, archive, setTitle, flushSession, purge, forcePurge, ownsSession, headerOf, canTouch, cwdFromBucket, backupToTrash,
+    moveToTrash, listTrash, restoreFromTrash, sweepTrash,
     tailMessages, appendBatch,
     // 已绑定 base 的版本，调用方不用自己算
     cwdFor: (umo) => cwdForUmo(umo, config.baseCwd || config.cwd || process.cwd()),
