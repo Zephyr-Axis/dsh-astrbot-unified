@@ -347,9 +347,11 @@ cd dsh-astrbot-unified
 | POST | `/inbound` | 执行任务，SSE 回传：`{umo, text}` |
 | POST | `/append` | 写一条消息：`{umo, cid, role, text}` |
 | POST | `/reset` | 标记上下文作废：`{umo, cid}` |
-| POST | `/archive` | 删掉单条会话：`{umo, cid}` 或 `{sessionId}`（有删除通道就真删，没有才归档） |
+| POST | `/archive` | 删掉单条会话：`{umo, cid}` 或 `{sessionId}`（只删 qq/ 下的，见下） |
 | POST | `/archive-umo` | **清空整个群**：`{umo}`，含孤儿会话 + 空工作区 |
-| POST | `/clean-orphans` | 清理所有孤儿会话 |
+| POST | `/clean-orphans` | 清理所有孤儿会话（只动 qq/ 下的） |
+| POST | `/purge` | 批量删：`{sessionIds:[...]}`，逐条返回结果 |
+| GET | `/trash` | 看回收站（每次删除前的自动备份） |
 | POST | `/astrbot/ask` | 问 AstrBot 的 LLM，**问完自动删掉那条 conversation** |
 | GET | `/astrbot/conversations` | 看 AstrBot 那边有哪些会话，标出没清掉的临时会话 |
 | POST | `/astrbot/sweep` | 立刻扫一遍临时会话：`{ttlMs}` |
@@ -428,7 +430,37 @@ AstrBot 换 conversation（`/new`、`/reset`）时旧 cid 会消失，但**不�
 
 `ctx.sessions.get()` 只查内存。重启后所有会话都不在内存里，直接重建会撞 `already exists`。正确做法是先 `ctx.agents.resume({ resumeSessionId })`。
 
-### 10. 真删要走引擎的删除通道
+### 10. 删除必须 fail-closed，只动自己建的会话
+
+**血的教训**：之前用「磁盘上有、mapping 里没有」当孤儿判据，把用户
+`/root/workspace` 下正常项目的对话删了——mapping 只记 QQ 会话，
+拿它当全集必然误伤。
+
+正确做法是**按归属判断**，而且三态都保守：
+
+| 情况 | 处理 |
+| --- | --- |
+| cwd 在 `<baseCwd>/qq/` 下 | 可以删 |
+| cwd 明确不在 | 拒绝，返回 `out-of-scope` |
+| 查不到 cwd（会话已损坏/不在索引里） | **也拒绝**，返回 `unknown-owner` |
+
+第三条最关键：以前写的是 `if (header && !owns) refuse`——header 拿不到时直接放行，
+正是这个洞造成了误删。现在查不到就拒绝，真要删得显式传 `force: true`。
+
+cwd 的来源按顺序兜底：
+
+```
+ctx.sessions.get(id).header.cwd        ← 内存里的活会话
+sessionPersistence.list() 里的 header  ← 磁盘索引
+桶目录名反推                            ← --root-workspace-qq-groups-1-- → /root/workspace/qq/groups/1
+```
+
+三层都拿不到才判 `unknown-owner`。
+
+另外**每次删除前都会自动备份**到 `~/.dsh/dsh-astrbot-unified/trash/`，
+删错了还能捞回来（`GET /trash` 能看到）。
+
+### 11. 真删要走引擎的删除通道
 
 `workspaceRegistry.archiveSession()` 只是往 `archivedSessionIds` 加标记，
 **不动 `sessionIds`**，JSONL 也还在磁盘上——那不算删。
@@ -451,12 +483,12 @@ await seam.delete(id, {
 界面点开会报错。调用前必须先把 agent 摘掉（`agent.dshGoDispose()`），
 否则会以 `writer-held` 拒绝。
 
-### 11. 删除同步不能用「基线 + 差异」
+### 12. 删除同步不能用「基线 + 差异」
 
 基线只在插件启动时建一次，之后新建的映射永远不在比对范围内，删除同步会静默失效。
 正确做法是**每轮全量对比**：拿 DSH 的映射表，逐条查 AstrBot 那边还在不在。
 
-### 12. 孤儿会话
+### 13. 孤儿会话
 
 映射表被清空（比如手动清理）后，磁盘上的会话就成了孤儿：界面看不见、也删不掉，
 删除同步也扫不到（它依赖映射表）。
@@ -468,7 +500,7 @@ GET  /orphans        列出磁盘上有、映射里没有的 qq 会话
 POST /clean-orphans  一键删掉所有孤儿
 ```
 
-### 13. `/api/v1/chat` 的 `username` 不能是管理员
+### 14. `/api/v1/chat` 的 `username` 不能是管理员
 
 调 AstrBot 的 Open API 聊天接口时，`username` 如果等于 `admins_id` 里的任何一个号，
 会直接被拒：
