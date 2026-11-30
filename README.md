@@ -352,6 +352,7 @@ cd dsh-astrbot-unified
 | POST | `/clean-orphans` | 清理所有孤儿会话（只动 qq/ 下的） |
 | POST | `/purge` | 批量删：`{sessionIds:[...]}`，逐条返回结果 |
 | GET | `/trash` | 看回收站（每次删除前的自动备份） |
+| POST | `/clean-workspaces` | 清空工作区：`{dryRun}`，默认干跑，只删 qq/ 下没有会话的 |
 | POST | `/astrbot/ask` | 问 AstrBot 的 LLM，**问完自动删掉那条 conversation** |
 | GET | `/astrbot/conversations` | 看 AstrBot 那边有哪些会话，标出没清掉的临时会话 |
 | POST | `/astrbot/sweep` | 立刻扫一遍临时会话：`{ttlMs}` |
