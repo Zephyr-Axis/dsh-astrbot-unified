@@ -167,7 +167,16 @@ export function apply(ctx, rawConfig = {}) {
     startServer()
     // 定期清理死回合
     setInterval(() => turns.sweep(), 5 * 60 * 1000).unref?.()
-    // 兜底：进程被杀时临时会话没删掉，按 TTL 扫一遍
+    // 回收站：每天清一次超过 30 天的条目
+    {
+      const run = () => ops.sweepTrash({ keepDays: 30 })
+        .then((r) => { if (r.removed.length) logger.info?.('[unified] 回收站清理 %d 条', r.removed.length) })
+        .catch((err) => logger.warn?.('[unified] 回收站清理失败：%s', err?.message ?? err))
+      setInterval(run, 24 * 60 * 60 * 1000).unref?.()
+      setTimeout(run, 5 * 60 * 1000).unref?.()
+    }
+
+    // 归档堆积清理：开着的话每轮顺手检查一次，超阈值就删最旧的    // 兜底：进程被杀时临时会话没删掉，按 TTL 扫一遍
     if (config.astrbotCleanup) {
       const every = Math.max(5, Number(config.astrbotSweepMinutes) || 30) * 60 * 1000
       const ttl = Math.max(1, Number(config.astrbotTtlHours) || 6) * 3600 * 1000
@@ -273,7 +282,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge', 'trash', 'clean-workspaces'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge', 'trash', 'trash-restore', 'clean-workspaces'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -555,19 +564,42 @@ export function apply(ctx, rawConfig = {}) {
           return json(res, 200, { ok: true, dryRun, removed, kept, count: removed.length })
         }
 
-        // 看回收站里有什么（删除前的自动备份）
+        // 回收站：删除前的会话备份，保留 30 天
         if (req.method === 'GET' && url.pathname === '/trash') {
           try {
-            const dir = join(dataDir(), 'trash')
-            let items = []
-            try {
-              for (const name of await readdir(dir)) {
-                const st = await stat(join(dir, name))
-                if (st.isDirectory()) items.push({ name, at: st.mtimeMs, bytes: st.size })
-              }
-            } catch { /* 没有回收站 */ }
-            items.sort((a, b) => b.at - a.at)
-            return json(res, 200, { ok: true, count: items.length, items })
+            const items = await ops.listTrash()
+            return json(res, 200, { ok: true, keepDays: 30, count: items.length, items })
+          } catch (err) {
+            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
+          }
+        }
+
+        // 从回收站还原一条：{name} 或 {sessionId}
+        if (req.method === 'POST' && url.pathname === '/trash/restore') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          let name = String(body?.name || '').trim()
+          if (!name && body?.sessionId) {
+            const items = await ops.listTrash()
+            const hit = items.find((x) => x.sessionId === String(body.sessionId))
+            if (!hit) return json(res, 404, { ok: false, error: '回收站里没有这个会话' })
+            name = hit.name
+          }
+          if (!name) return json(res, 400, { ok: false, error: 'name 或 sessionId 必填' })
+          try {
+            const r = await ops.restoreFromTrash(name)
+            return json(res, r.ok ? 200 : 409, r)
+          } catch (err) {
+            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
+          }
+        }
+
+        // 手动清回收站：{keepDays} 默认 30，0 = 全清
+        if (req.method === 'POST' && url.pathname === '/trash/sweep') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const keepDays = Number.isFinite(Number(body.keepDays)) ? Number(body.keepDays) : 30
+          try {
+            const r = await ops.sweepTrash({ keepDays })
+            return json(res, 200, { ok: true, ...r })
           } catch (err) {
             return json(res, 502, { ok: false, error: String(err?.message ?? err) })
           }
