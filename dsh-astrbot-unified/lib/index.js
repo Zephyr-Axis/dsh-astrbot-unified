@@ -10,7 +10,7 @@ import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, readdir, stat } from 'node:fs/promises'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { Mapping } from './mapping.js'
@@ -273,7 +273,7 @@ export function apply(ctx, rawConfig = {}) {
         if (req.method === 'GET' && url.pathname === '/health') {
           return json(res, 200, {
             ok: true, plugin: name, host: config.host, port: config.port,
-            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile'],
+            capabilities: ['inbound-task', 'mirror-append', 'mirror-reset', 'mirror-archive', 'session-map', 'astrbot-ask', 'astrbot-cleanup', 'reconcile', 'purge', 'trash'],
           })
         }
         if (!authed(req)) return json(res, 401, { ok: false, error: 'unauthorized' })
@@ -338,8 +338,8 @@ export function apply(ctx, rawConfig = {}) {
           if (!text) return json(res, 400, { ok: false, error: 'text 必填' })
           const { sessionId, created } = await ops.ensureSession(umo, cid, { cwd: body.cwd })
           if (role === 'assistant') {
-            const n = (turns.get(sessionId)?.turnNo ?? 0) + 1
-            await ops.appendAsTurn(sessionId, { text, turnNo: n, provider: 'astrbot', model: config.sourceTag })
+            // turnNo 交给 sessions.js 从日志里取：内存里的回合表在这条路径上是空的
+            await ops.appendAsTurn(sessionId, { text, provider: 'astrbot', model: config.sourceTag })
           } else {
             await ops.appendUserMessage(sessionId, text)
           }
@@ -356,7 +356,10 @@ export function apply(ctx, rawConfig = {}) {
           return json(res, 200, { ok: true, sessionId: known.sessionId })
         }
 
-        // 列出孤儿会话：磁盘上有、映射表里没有的（用于排查「删不掉」）
+        // 列出孤儿会话：**本插件建的**、映射表里没有的（用于排查「删不掉」）
+        //
+        // 判据必须是「归属」而不是「mapping 里没有」：
+        // mapping 只记 QQ 会话，拿它当全集会把用户其它工作区的对话全算成孤儿。
         if (req.method === 'GET' && url.pathname === '/orphans') {
           const snaps = await ctx.sessionPersistence?.list?.() ?? []
           const mapped = new Set()
@@ -366,29 +369,34 @@ export function apply(ctx, rawConfig = {}) {
             }
           }
           const orphans = (snaps || [])
+            .filter((x) => ops.ownsSession(x))
             .map((x) => ({ id: x?.header?.id, cwd: x?.header?.cwd }))
-            .filter((x) => x.id && !mapped.has(x.id) && String(x.cwd || '').includes('/qq/'))
+            .filter((x) => x.id && !mapped.has(x.id))
           return json(res, 200, { ok: true, count: orphans.length, orphans })
         }
 
         // 清理所有孤儿会话（映射表里没有的 qq 会话）
         if (req.method === 'POST' && url.pathname === '/clean-orphans') {
+          const body = JSON.parse((await readBody(req)) || '{}')
           const snaps = await ctx.sessionPersistence?.list?.() ?? []
           const mapped = new Set()
           for (const cids of Object.values(mapping.data)) {
             for (const rec of Object.values(cids)) if (rec?.sessionId) mapped.add(rec.sessionId)
           }
           const targets = (snaps || [])
+            .filter((x) => ops.ownsSession(x))
             .map((x) => ({ id: x?.header?.id, cwd: x?.header?.cwd }))
-            .filter((x) => x.id && !mapped.has(x.id) && String(x.cwd || '').includes('/qq/'))
+            .filter((x) => x.id && !mapped.has(x.id))
+          const force = body?.force === true
           const removed = []
+          const skipped = []
           for (const t of targets) {
-            const r = await ops.purge(t.id)
+            const r = await ops.purge(t.id, { force })
             if (r.deleted) removed.push(t.id)
-            else if (await ops.archive(t.id)) removed.push(t.id)
+            else skipped.push({ sessionId: t.id, reason: r.reason })
           }
           logger?.info?.('[unified] 清理孤儿：%d 个', removed.length)
-          return json(res, 200, { ok: true, deleted: removed, count: removed.length })
+          return json(res, 200, { ok: true, deleted: removed, count: removed.length, skipped })
         }
 
         // 按 umo 清空：归档该群/私聊下的所有会话（含映射表里没有的孤儿）
@@ -472,11 +480,22 @@ export function apply(ctx, rawConfig = {}) {
             target = mapping.get(umo, cid)?.sessionId
           }
           if (!target) return json(res, 200, { ok: true, skipped: 'no-mapping' })
+          // 手动删也必须过归属检查：只允许删 <baseCwd>/qq/ 下面的会话，
+          // 传错 id 时直接拒，别把用户别的项目对话删了。
+          const own = await ops.canTouch(target)
+          if (!own.ok && body.force !== true) {
+            return json(res, 403, {
+              ok: false, sessionId: target, reason: own.reason,
+              error: own.reason === 'unknown-owner'
+                ? '查不到这个会话的 cwd，为安全起见不删。确认要删就在请求里加 "force": true'
+                : `这个会话的 cwd 是 ${own.cwd}，不在本插件的 qq/ 目录下，拒绝删除`,
+            })
+          }
           // mode=archive 只归档不删（排查/对照用）；默认直接删
           const archiveOnly = body.mode === 'archive'
           const pr = archiveOnly
             ? { deleted: false, archived: await ops.archive(target) }
-            : await ops.purge(target)
+            : await ops.purge(target, { force: body.force === true })
           const ok = pr.deleted ? true : (pr.archived ?? await ops.archive(target))
           if (umo && cid) { mapping.drop(umo, cid); await mapping.save() }
           // DSH 会话没了，它名下的 AstrBot 长期会话也没用了
@@ -488,7 +507,45 @@ export function apply(ctx, rawConfig = {}) {
               logger?.warn?.('[unified] 清理绑定会话失败：%s', err?.message ?? err)
             }
           }
-          return json(res, 200, { ok, sessionId: target, deleted: pr.deleted, dropped })
+          return json(res, 200, {
+            ok, sessionId: target, deleted: pr.deleted,
+            reason: pr.reason, via: pr.via, alreadyGone: pr.alreadyGone,
+            dropped,
+          })
+        }
+
+        // 批量删除：给一串 sessionId，逐个删并报告每条的结果
+        if (req.method === 'POST' && url.pathname === '/purge') {
+          const body = JSON.parse((await readBody(req)) || '{}')
+          const ids = Array.isArray(body?.sessionIds) ? body.sessionIds : []
+          if (!ids.length) return json(res, 400, { ok: false, error: 'sessionIds 必填' })
+          const force = body?.force === true
+          const results = []
+          for (const sid of ids) {
+            // purge 内部已做归属检查（fail-closed）+ 失败退回归档
+            const r = await ops.purge(String(sid), { force })
+            results.push({ sessionId: sid, ...r })
+          }
+          const okCount = results.filter((x) => x.deleted).length
+          return json(res, 200, { ok: true, total: ids.length, deleted: okCount, results })
+        }
+
+        // 手动触发归档清理（不传参就用配置里的阈值）        // 看回收站里有什么（删除前的自动备份）
+        if (req.method === 'GET' && url.pathname === '/trash') {
+          try {
+            const dir = join(dataDir(), 'trash')
+            let items = []
+            try {
+              for (const name of await readdir(dir)) {
+                const st = await stat(join(dir, name))
+                if (st.isDirectory()) items.push({ name, at: st.mtimeMs, bytes: st.size })
+              }
+            } catch { /* 没有回收站 */ }
+            items.sort((a, b) => b.at - a.at)
+            return json(res, 200, { ok: true, count: items.length, items })
+          } catch (err) {
+            return json(res, 502, { ok: false, error: String(err?.message ?? err) })
+          }
         }
 
         // 补漏：AstrBot 把某个 cid 最近的完整消息发过来，DSH 比对尾巴后补写缺的。
