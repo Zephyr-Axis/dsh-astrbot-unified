@@ -352,8 +352,12 @@ class DshUnifiedPlugin(Star):
 
         cleaned = 0
         for umo, cids in mapped.items():
-            if umo.startswith("webchat:"):
-                continue                # 程序调 API 产生的，不参与
+            # webchat:* 是 dsh 端调 AstrBot LLM 时产生的会话（/astrbot/ask）。
+            # 以前整段跳过，结果 AstrBot 那边问完就删了 conversation，
+            # DSH 这边却一直残留。这里改成同样的判据：
+            # AstrBot 侧这个 umo 一条都不剩 → 连 DSH 侧一起清。
+            # keep 的连续会话不受影响——它们的 AstrBot conversation 还在，
+            # 只有显式删掉才会走到这里。
             live = now.get(umo)
             if live is not None and len(live) > 0:
                 continue                # 该 umo 还有对话，只是换会话，不动
