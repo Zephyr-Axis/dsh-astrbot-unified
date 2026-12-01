@@ -427,7 +427,9 @@ turn/start → step/start → assistant/message → step/end → turn/end
 
 AstrBot 换 conversation（`/new`、`/reset`）时旧 cid 会消失，但**不代表用户删了对话**。只有当整个 umo 一条 conversation 都不剩时才该删。
 
-同时要跳过 `webchat:*`——那是程序调 API 产生的，不是真实聊天。
+`webchat:*` 也要纳入比对——那是 dsh 端调 AstrBot LLM（`/astrbot/ask`）产生的会话。
+AstrBot 那边问完就删了 conversation，轮询必须把 DSH 侧对应的会话一起清掉，否则会一直残留。
+keep 的连续会话不受影响：它们的 AstrBot conversation 还在，只有真删了才会走到清理。
 
 ### 9. 会话不在内存时不能重建
 
